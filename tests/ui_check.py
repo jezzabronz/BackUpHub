@@ -1,5 +1,5 @@
 """Clicks through both web pages in a real browser. Run with tests/ui.sh."""
-import os, subprocess, sys, tempfile, time, zipfile
+import os, re, subprocess, sys, tempfile, time, zipfile
 import httpx
 from playwright.sync_api import expect, sync_playwright
 
@@ -62,6 +62,35 @@ try:
         c.get_by_role("button", name="Back up now").click()
         expect(c.get_by_text("Last run ok")).to_be_visible(timeout=20000)
         c.screenshot(path=f"{SHOTS}/client.png", full_page=True)
+        assert c.evaluate("document.querySelector('.brand img').naturalWidth") > 0, "logo did not load"
+        for icon in ["/favicon.ico", *(c.evaluate("[...document.querySelectorAll('link[rel~=icon],link[rel=apple-touch-icon],link[rel=manifest]')].map(l => l.getAttribute('href'))")),
+                     *(i["src"] for i in httpx.get("https://127.0.0.1:9444/static/site.webmanifest", verify=False).json()["icons"])]:
+            assert httpx.get("https://127.0.0.1:9444" + icon, verify=False).status_code == 200, icon
+        # A backup big enough to watch.
+        os.makedirs(f"{t}/host/videos/holiday")
+        with open(f"{t}/host/videos/holiday/beach.mp4", "wb") as f:
+            for _ in range(36):
+                f.write(os.urandom(25_000_000))
+        c.reload()
+        c.get_by_label("Name", exact=True).fill("Videos")
+        c.locator(".item", has_text="videos/").get_by_role("button", name="Add", exact=True).click()
+        c.get_by_role("button", name="Save job").click()
+        live = c.locator("section", has=c.get_by_role("heading", name="Backing up now"))
+        expect(c.locator("strong", has_text="Videos")).to_be_visible()
+        expect(live).to_be_hidden()
+        c.get_by_role("button", name="Back up now").last.click()
+        expect(live.get_by_text("/videos/holiday/beach.mp4")).to_be_visible()
+        expect(live.locator(".percent")).to_have_text(re.compile(r"^[1-9]\d?%$"))
+        first = c.locator("progress").evaluate("p => p.value")
+        c.wait_for_timeout(1000)  # let the bar finish sliding
+        c.screenshot(path=f"{SHOTS}/progress.png")
+        c.set_viewport_size({"width": 390, "height": 800})
+        assert c.evaluate("document.documentElement.scrollWidth") <= 390, "progress card scrolls sideways on a phone"
+        c.screenshot(path=f"{SHOTS}/progress-phone.png")
+        c.set_viewport_size({"width": 1100, "height": 900})
+        c.wait_for_function("v => document.querySelector('progress').value > v", arg=first)
+        expect(live).to_be_hidden(timeout=30000)
+        expect(c.get_by_text("Last run ok")).to_have_count(2)
         def walk(pg, folder):
             pg.get_by_role("button", name="docs/").click()
             expect(pg.get_by_text(EVIL, exact=True)).to_be_visible()
@@ -73,7 +102,7 @@ try:
             pg.get_by_role("button", name="Start restore").click()
             expect(pg.get_by_text("Finished.")).to_be_visible(timeout=20000)
             assert [f for _, _, fs in os.walk(f"{t}/targets/mnt/{folder}") for f in fs] == [EVIL]
-        c.get_by_role("button", name="Browse and restore").click()
+        c.get_by_role("button", name="Browse and restore").first.click()
         walk(c, "from-client")
         expect(s.get_by_text("Docs: ok")).to_be_visible(timeout=15000)
         s.screenshot(path=f"{SHOTS}/server.png", full_page=True)
@@ -92,6 +121,8 @@ try:
         assert all("423" in x for x in problems[before:]), problems
         del problems[before:]
         s.get_by_role("button", name="Open backups").click()
+        s.get_by_label("Backup from").select_option(index=1)  # the newest is Videos
+        expect(s.get_by_role("button", name="docs/")).to_be_visible()
         with s.expect_download() as d:
             s.get_by_role("link", name="ZIP").click()
         assert zipfile.is_zipfile(d.value.path())

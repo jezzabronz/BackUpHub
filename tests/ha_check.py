@@ -79,6 +79,11 @@ try:
     assert add("127.0.0.1", good)["type"] == "create_entry" and add("127.0.0.1", server_code)["type"] == "create_entry"
     assert add("127.0.0.1", good)["reason"] == "already_configured"
     print("setup flow ok")
+    for name in ("icon.png", "icon@2x.png", "logo.png", "logo@2x.png"):
+        r = ha.get(f"/api/brands/integration/backuphub/{name}", params={"placeholder": "no"})
+        with open(f"/srv/brand/{name}", "rb") as f:
+            assert r.status_code == 200 and r.content == f.read(), (name, r.status_code)
+    print("Home Assistant serves our icon and logo")
 
     states = lambda: {x["entity_id"]: x for x in ok(ha.get("/api/states"))}
     ours = wait("entities", lambda: (lambda x: len([k for k in x if "backuphub" in k]) >= 12 and {k: v for k, v in x.items() if "backuphub" in k})(states()))

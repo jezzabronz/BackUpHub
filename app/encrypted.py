@@ -16,7 +16,7 @@ class Restic:
     def __init__(self, repo, password, cacert=None, cache_dir=None, connect_timeout=30):
         self.connect_timeout = connect_timeout
         # Secrets go through the environment so they never show in `ps`.
-        self.env = {**os.environ, "RESTIC_REPOSITORY": repo, "RESTIC_PASSWORD": password}
+        self.env = {**os.environ, "RESTIC_REPOSITORY": repo, "RESTIC_PASSWORD": password, "RESTIC_PROGRESS_FPS": "2"}
         self.base = ["restic", "--json"]
         if cacert:
             self.base += ["--cacert", cacert]
@@ -52,7 +52,7 @@ class Restic:
             args += ["--exclude", e]
         p = subprocess.Popen([*args, "--", *paths], env=self.env, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        summary, messages = None, []
+        summary, messages, counted = None, [], False
         with p:
             for line in p.stdout:
                 try:
@@ -65,7 +65,11 @@ class Restic:
                     summary = m
                 elif kind == "status":
                     if on_progress:
-                        on_progress(m)
+                        # The totals grow until restic has looked through every folder. Only then does it estimate a time.
+                        counted = counted or bool(m.get("seconds_remaining"))
+                        on_progress({"counting": not counted, "bytes_done": m.get("bytes_done", 0), "bytes_total": m.get("total_bytes", 0),
+                                     "files_done": m.get("files_done", 0), "files_total": m.get("total_files", 0),
+                                     "seconds_left": m.get("seconds_remaining"), "current": m.get("current_files") or []})
                 elif kind in ("error", "exit_error"):
                     messages.append(line.strip())
         code = p.returncode

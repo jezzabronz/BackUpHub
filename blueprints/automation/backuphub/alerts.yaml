@@ -61,6 +61,8 @@ actions:
             message: "{{ state_attr(problem, 'summary') }}"
             data:
               tag: "backuphub_{{ problem }}"
+              notification_icon: mdi:cloud-alert
+              color: "#ff9900"
       - alias: Fixed
         conditions:
           - condition: template
@@ -75,3 +77,5 @@ actions:
             message: BackUpHub has no problems to report.
             data:
               tag: "backuphub_{{ problem }}"
+              notification_icon: mdi:cloud-check
+              color: "#ff9900"

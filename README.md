@@ -1,4 +1,4 @@
-# BackUpHub
+<h1><img src="app/static/logo.svg" alt="BackUpHub" height="90"></h1>
 
 *Always have a backup partner.*
 
@@ -7,6 +7,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Encrypted backups to another machine.** Files are encrypted before they leave. The backup server cannot read them, and a hacked client cannot delete old ones.
 - **Plain backups to a local disk.** Dated folders of ordinary files that you can open directly.
 - **Schedules**, set per job in the browser.
+- **Live progress**: a progress bar and the file being backed up right now.
 - **Browse and restore from either machine**, as normal files. If the client dies, the server's page has a full recovery guide.
 - **Phone alerts** for failed or overdue backups, lost connections and low storage.
 
@@ -150,6 +151,8 @@ You need the [Home Assistant app](https://companion.home-assistant.io) on your p
 | *Job* last good backup | When it last worked |
 
 New jobs appear by themselves.
+
+The BackUpHub icon needs Home Assistant 2026.3 or newer, and appears once the integration is installed and Home Assistant has restarted. Everything else works on older versions.
 
 ### Other monitoring tools
 

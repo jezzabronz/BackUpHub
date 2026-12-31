@@ -33,6 +33,10 @@ def main():
     static = os.path.join(os.path.dirname(__file__), "static")
     app.mount("/static", StaticFiles(directory=static))
 
+    @app.get("/favicon.ico")
+    def favicon():
+        return FileResponse(os.path.join(static, "favicon.ico"))
+
     @app.get("/")
     def index():
         return FileResponse(os.path.join(static, "index.html"))

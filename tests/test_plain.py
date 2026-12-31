@@ -1,5 +1,5 @@
 import datetime, os, tempfile, unittest
-from app.plain import Plain, PlainError
+from app.plain import Plain, PlainError, Progress
 
 T = [datetime.datetime(2026, 1, d) for d in range(1, 10)]
 
@@ -34,6 +34,25 @@ class PlainTest(unittest.TestCase):
         self.assertEqual([n["name"] for n in self.p.ls(c, self.src)], ["sub"])
         self.p.delete(self.a)
         self.assertEqual(self.read(b, "same.txt"), "same")
+
+    def test_progress(self):
+        with open(f"{self.src}/big é.bin", "wb") as f:
+            f.write(os.urandom(300_000_000))
+        os.link(f"{self.src}/same.txt", f"{self.src}/zz-hard.txt")
+        self.write("skipme", "x" * 5000)
+        seen = []
+        b, warnings = self.p.backup([self.src], ["skipme"], now=T[1], on_progress=seen.append)
+        self.assertEqual(warnings, [])
+        size = 300_000_000 + 4 + 4 + 3
+        self.assertEqual({(p["bytes_total"], p["files_total"]) for p in seen}, {(size, 4)})
+        self.assertEqual([p["bytes_done"] for p in seen], sorted(p["bytes_done"] for p in seen))
+        report = Progress(seen.append, 4, size)
+        for line in (">f+++++++++ 100 /a b", "     32,768  10%    1.00kB/s", "hf          50 /same", ">f.st...... 7 /c"):
+            report.line(line)
+        report.publish()
+        self.assertEqual((seen[-1]["bytes_done"], seen[-1]["files_done"], seen[-1]["current"]), (150, 3, ["/c"]))
+        self.assertFalse(os.path.exists(f"{self.t}/store/.count"))
+        self.assertTrue(os.path.exists(self.p.path(b, f"{self.src}/big é.bin")))
 
     def test_exclude(self):
         b, _ = self.p.backup([self.src], ["sub"], now=T[1])

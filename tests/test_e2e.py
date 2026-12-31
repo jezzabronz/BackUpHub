@@ -107,6 +107,26 @@ class E2E(unittest.TestCase):
     def test_plain_backup_restore(self):
         self.roundtrip("plain")
 
+    def test_live_progress(self):
+        self.pair()
+        with open(f"{self.t}/host/docs/big.bin", "wb") as f:
+            for _ in range(40):
+                f.write(os.urandom(25_000_000))
+        for kind in ("encrypted", "plain"):
+            with self.subTest(kind):
+                jid = self.ok(self.c.post("/client/jobs", json={"name": kind, "kind": kind, "paths": ["/docs"]}))["id"]
+                self.ok(self.c.post(f"/client/jobs/{jid}/run"))
+                seen, end = [], time.time() + 25
+                while (r := self.ok(self.c.get("/client/progress"))["running"]) and time.time() < end:
+                    self.assertEqual(r["name"], kind)
+                    seen.append(r["progress"])
+                    time.sleep(0.05)
+                self.assertIsNone(r)
+                seen = [p for p in seen if p]
+                self.assertIn(["/docs/big.bin"], [p["current"] for p in seen])
+                self.assertTrue(any(p["percent"] is not None and 0 < p["percent"] < 100 for p in seen), seen[-3:])
+                self.assertEqual(self.ok(self.c.get("/client"))["runs"][0]["status"], "ok")
+
     def test_missing_folder_fails_loudly(self):
         jid = self.ok(self.c.post("/client/jobs", json={"name": "x", "kind": "plain", "paths": ["/nope"]}))["id"]
         r = self.run_job(jid)

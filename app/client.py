@@ -156,18 +156,25 @@ def build(data, require, port, web_cert_path):
 
     def execute(j, run):
         snapshot, message = None, ""
+
+        def on_progress(p):
+            total, done = p["bytes_total"], p["bytes_done"]
+            # Between files there is nothing current, so keep showing the last one.
+            current = [outside(f) for f in p["current"]] or progress.get(run, {}).get("current", [])
+            # Only a finished run is 100%: restic still has its index to save after the last file.
+            percent = None if p["counting"] or not total else min(99, int(100 * done / total))
+            progress[run] = {**p, "current": current, "percent": percent}
+
         try:
             paths = [inside(p) for p in j["paths"]]
             missing = [outside(p) for p in paths if not os.path.lexists(p)]
             if missing:
                 raise ResticError("Not found: " + ", ".join(missing))
             if j["kind"] == "encrypted":
-                summary, warnings = engine(j).backup(paths, j["excludes"],
-                                                     lambda m: progress.__setitem__(run, m.get("percent_done", 0)),
-                                                     tag=j["name"])
+                summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"])
                 snapshot = summary["snapshot_id"]
             else:
-                snapshot, warnings = engine(j).backup(paths, j["excludes"])
+                snapshot, warnings = engine(j).backup(paths, j["excludes"], on_progress=on_progress)
             status, message = ("warning" if warnings else "ok"), "\n".join(warnings[:50])
         except Exception as e:
             status, message = "failed", getattr(e, "detail", None) or str(e) or type(e).__name__
@@ -202,6 +209,12 @@ def build(data, require, port, web_cert_path):
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
                          for r in db.q("SELECT * FROM runs ORDER BY id DESC LIMIT 50")]}
+
+    @ui.get("/client/progress")
+    def live():
+        """What is being backed up right now. Small, because the page asks every second."""
+        rows = db.q("SELECT r.id, r.started, j.name FROM runs r JOIN jobs j ON j.id=r.job WHERE r.status='running' ORDER BY r.id DESC LIMIT 1")
+        return {"running": {**rows[0], "elapsed": max(0, time.time() - rows[0]["started"]), "progress": progress.get(rows[0]["id"])} if rows else None}
 
     @ui.post("/client/pair")
     def pair(body: PairCode):
