@@ -104,7 +104,22 @@ function unlockPage(c) {
 }
 async function openClient(c) {
   const src = "/server/sources/" + c.id;
-  await browse(c.name, src, serverPage, ["zip", "tar"], button("Lock", async () => { await api("POST", src + "/lock"); await serverPage(); }));
+  await browse(c.name, src, serverPage, ["zip", "tar"], [button("Delete encrypted backups", () => deletePage(c)), button("Lock", async () => { await api("POST", src + "/lock"); await serverPage(); })]);
+}
+async function deletePage(c) {
+  const src = "/server/sources/" + c.id, jobs = new Map();
+  for (const s of await api("GET", src + "/snapshots")) jobs.set(s.name, [...(jobs.get(s.name) || []), s]);
+  clearInterval(timer);
+  main.replaceChildren(card("Delete encrypted backups of " + c.name,
+    para("This frees their space and cannot be undone. If you unencrypted them, first check that the readable copies are there and open one."),
+    ...[...jobs].map(([name, list]) => el("div", { className: "item" },
+      el("div", {}, el("strong", { textContent: name || "Unnamed" }), soft(list.length + (list.length === 1 ? " backup, " : " backups, ") + when(list[list.length - 1].time) + " to " + when(list[0].time))),
+      button("Delete these", async () => {
+        if (prompt("This deletes " + list.length + " encrypted backups of " + name + " for good. Type DELETE to go ahead.") !== "DELETE") return;
+        await api("POST", src + "/delete", { snapshots: list.map(s => s.id) });
+        await deletePage(c);
+      }))), ...(jobs.size ? [] : [soft("There are no encrypted backups.")]),
+    el("div", { className: "row" }, button("Back", serverPage))));
 }
 
 async function serverPage() {
@@ -273,14 +288,15 @@ function jobForm(j, clock) {
   const ex = field("Leave out (one pattern per line)", { rows: 3, placeholder: "cache", value: j.excludes.join("\n") }, "textarea"), sched = scheduleEditor(j.schedule, clock);
   kind.input.append(el("option", { value: "encrypted", textContent: "Encrypted, on the server" }), el("option", { value: "readable", textContent: "Readable, on the server" }));
   kind.input.value = j.kind;
-  kind.input.disabled = !!j.id;
-  const about = soft(""), explain = () => about.textContent = kind.input.value === "encrypted" ? "Nobody can read these files on the server's disk without your recovery key. Best for a server you do not fully control."
-    : "Kept as normal dated folders. Anyone who can use the server or its disks can open them. Best for your own server.";
+  const old = el("input", { type: "checkbox", checked: true }), convert = el("div", {}, el("label", { className: "check" }, old, "Also unencrypt the backups already made"),
+    soft("The next backup starts with this. It sends your recovery key to the server, which uses it once and does not keep it. The encrypted copies stay until you delete them on the server's page."));
+  const about = soft(""), explain = () => { convert.hidden = !(j.id && j.kind === "encrypted" && kind.input.value === "readable"); about.textContent = kind.input.value === "encrypted" ? "Nobody can read these files on the server's disk without your recovery key. Best for a server you do not fully control."
+    : "Kept as normal dated folders. Anyone who can use the server or its disks can open them. Best for your own server."; };
   kind.input.onchange = explain; explain();
-  return { node: [...name.node, ...kind.node, about, el("label", { textContent: "Files and folders" }), ...hostPicker(chosen), ...ex.node, ...sched.node, soft("If this machine is off at the set time, the backup starts when it is back on.")],
+  return { node: [...name.node, ...kind.node, about, convert, el("label", { textContent: "Files and folders" }), ...hostPicker(chosen), ...ex.node, ...sched.node, soft("If this machine is off at the set time, the backup starts when it is back on.")],
     value() {
       if (!chosen.size) throw new Error("Add at least one file or folder");
-      return { name: name.input.value.trim(), kind: kind.input.value, paths: [...chosen], excludes: ex.input.value.split("\n").map(x => x.trim()).filter(Boolean), schedule: sched.value() };
+      return { name: name.input.value.trim(), kind: kind.input.value, paths: [...chosen], excludes: ex.input.value.split("\n").map(x => x.trim()).filter(Boolean), schedule: sched.value(), unencrypt: !convert.hidden && old.checked };
     } };
 }
 function editPage(j, clock) {
@@ -313,7 +329,7 @@ function liveCard() {
     name.textContent = r.name;
     percent.textContent = known ? p.percent + "%" : "";
     if (known) bar.value = p.percent; else bar.removeAttribute("value");
-    amount.textContent = !p ? "Getting ready" : p.counting ? "Still counting. " + size(p.bytes_done) + " and " + files(p.files_done) + " checked so far"
+    amount.textContent = !p ? "Getting ready" : p.step ? p.step + ". " + size(p.bytes_done) + " of " + size(p.bytes_total) : p.counting ? "Still counting. " + size(p.bytes_done) + " and " + files(p.files_done) + " checked so far"
       : size(p.bytes_done) + " of " + size(p.bytes_total) + ", " + p.files_done.toLocaleString() + " of " + files(p.files_total) + " checked";
     time.textContent = "Running for " + duration(r.elapsed) + (p && p.seconds_left ? ", about " + duration(p.seconds_left) + " left" : "");
     now.replaceChildren(...(p ? p.current : []).map(f => el("div", { textContent: f })));

@@ -1,5 +1,6 @@
 """Client side of readable backups: the same operations as Readable, carried out by the server."""
 import contextlib
+import json
 import os
 import subprocess
 
@@ -49,6 +50,26 @@ class RemoteReadable:
             with contextlib.closing(c):
                 yield from r.iter_raw()
         return read()
+
+    def convert(self, name, key, snapshots, on_progress):
+        """Has the server unencrypt these backups into this job's readable folder."""
+        try:
+            with contextlib.closing(self.http()) as c, c.stream("POST", self.base + "/convert", timeout=600, json={
+                    "name": name, "recovery_key": key, "snapshots": snapshots}) as r:
+                if r.status_code != 200:
+                    r.read()
+                    raise ReadableError("The server needs the newest BackUpHub version" if r.status_code in (404, 405) else r.json().get("detail"))
+                for line in r.iter_lines():
+                    m = json.loads(line)
+                    if "error" in m:
+                        raise ReadableError(m["error"])
+                    if "finished" in m:
+                        return m["finished"]
+                    if m:
+                        on_progress(m)
+        except (httpx.HTTPError, ValueError) as e:
+            raise ReadableError(f"Lost the connection to the server: {e or type(e).__name__}") from None
+        raise ReadableError("Lost the connection to the server")
 
     def listing(self):
         return self._json("/snapshots")

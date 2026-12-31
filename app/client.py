@@ -26,7 +26,7 @@ from .schedule import Schedule, around
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, paths TEXT, excludes TEXT,
-  schedule TEXT, schedule_set REAL, uid TEXT);
+  schedule TEXT, schedule_set REAL, uid TEXT, convert TEXT);
 CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, job INTEGER, started REAL, finished REAL,
   status TEXT, snapshot TEXT, message TEXT);
 """
@@ -43,6 +43,7 @@ class Job(BaseModel):
     paths: list[str] = Field(min_length=1)
     excludes: list[str] = []
     schedule: Schedule = Schedule()
+    unencrypt: bool = False  # when switching to readable, also convert the backups already made
 
 
 def pinned_context(pem):
@@ -65,8 +66,8 @@ def build(data, require, port, web_cert_path):
     browser = Browser()
     inside, outside = browser.inside, browser.outside
     db = DB(os.path.join(data, "client.db"), SCHEMA)
-    if not any(c["name"] == "uid" for c in db.q("PRAGMA table_info(jobs)")):
-        db.q("ALTER TABLE jobs ADD COLUMN uid TEXT")
+    for column in {"uid", "convert"} - {c["name"] for c in db.q("PRAGMA table_info(jobs)")}:
+        db.q(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
     db.q("UPDATE jobs SET uid=lower(hex(randomblob(4))) WHERE uid IS NULL")
     db.q("UPDATE runs SET status='failed', finished=?, message='Interrupted by a restart' WHERE status='running'",
          time.time())
@@ -174,6 +175,25 @@ def build(data, require, port, web_cert_path):
                     out["problems"].append("The storage service on the backup server is not running")
         return out
 
+    def unencrypt(j, run):
+        """Has the server convert this job's older encrypted backups. A problem must not hold up the new backup, so it is
+        returned as a warning, and the next run tries again."""
+        if not j["convert"]:
+            return None
+
+        def on_progress(p):
+            progress[run] = {"counting": False, "bytes_done": p["bytes_done"], "bytes_total": p["bytes_total"], "files_done": 0, "files_total": 0,
+                             "seconds_left": None, "percent": min(99, int(100 * p["bytes_done"] / (p["bytes_total"] or 1))),
+                             "current": [], "step": f"Unencrypting backup {p['number']} of {p['of']} on the server"}
+        try:
+            engine(j).convert(j["name"], db.get("key"), json.loads(j["convert"]), on_progress)
+        except Exception as e:
+            return f"The older backups are not unencrypted yet, and the next backup will try again: {getattr(e, 'detail', None) or e}"
+        finally:
+            progress.pop(run, None)
+        db.q("UPDATE jobs SET convert=NULL WHERE id=?", j["id"])
+        return None
+
     def execute(j, run):
         snapshot, message = None, ""
 
@@ -196,7 +216,9 @@ def build(data, require, port, web_cert_path):
                 snapshot = summary["snapshot_id"]
             else:
                 engine(j)
+                problem = unencrypt(j, run)
                 snapshot, warnings = send_readable(j, paths, skip, lambda p: on_progress({**p, "current": [browser.root + f for f in p["current"]]}))
+                warnings = [problem, *warnings] if problem else warnings
             status, message = ("warning" if warnings else "ok"), "\n".join(warnings[:50])
         except Exception as e:
             status, message = "failed", getattr(e, "detail", None) or str(e) or type(e).__name__
@@ -310,12 +332,14 @@ def build(data, require, port, web_cert_path):
     @ui.put("/client/jobs/{jid}")
     def edit_job(jid: int, body: Job):
         old = job_row(jid)
-        if body.kind != old["kind"]:
-            raise HTTPException(400, "The storage type cannot be changed. Add a new job instead")
         check(body)
+        waiting = old["convert"] if body.kind == "readable" else None
+        if body.kind == "readable" and old["kind"] == "encrypted" and body.unencrypt:
+            made = [r["snapshot"] for r in db.q("SELECT snapshot FROM runs WHERE job=? AND snapshot IS NOT NULL", jid)]
+            waiting = json.dumps([m for m in made if re.fullmatch("[0-9a-f]{64}", m)]) if made else None
         since = old["schedule_set"] if body.schedule.model_dump() == old["schedule"] else time.time()
-        db.q("UPDATE jobs SET name=?, paths=?, excludes=?, schedule=?, schedule_set=? WHERE id=?", body.name, json.dumps(body.paths),
-             json.dumps(body.excludes), body.schedule.model_dump_json(), since, jid)
+        db.q("UPDATE jobs SET name=?, kind=?, paths=?, excludes=?, schedule=?, schedule_set=?, convert=? WHERE id=?", body.name, body.kind,
+             json.dumps(body.paths), json.dumps(body.excludes), body.schedule.model_dump_json(), since, waiting, jid)
         return {"ok": True}
 
     @ui.delete("/client/jobs/{jid}")
@@ -362,8 +386,9 @@ def build(data, require, port, web_cert_path):
         if j["kind"] == "readable":
             return [{**n, "name": j["name"]} for n in engine(j).listing()] if any(
                 b["id"] == j["uid"] for b in readable_backups()) else []
+        kept = {s["id"] for s in restic().snapshots()}  # some may have been deleted on the server
         return [{"id": r["snapshot"], "time": r["started"], "name": j["name"], "paths": j["paths"], "status": r["status"]}
-                for r in db.q("SELECT * FROM runs WHERE job=? AND snapshot IS NOT NULL ORDER BY id DESC", j["id"])]
+                for r in db.q("SELECT * FROM runs WHERE job=? AND snapshot IS NOT NULL ORDER BY id DESC", j["id"]) if r["snapshot"] in kept]
 
     browser.attach(ui, "/client/sources/{src}", engine_for, snapshots_for)
 

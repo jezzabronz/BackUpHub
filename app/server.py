@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import certs, monitor, tunnel
+from . import certs, convert, monitor, tunnel
 from .browser import Browser, chunks, guarded
 from .core import DB, digest
 from .encrypted import Restic
@@ -54,6 +54,16 @@ class JobStatus(BaseModel):
     last_run: float | None = None
     last_success: float | None = None
     next: float | None = None
+
+
+class Convert(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    recovery_key: str = Field(min_length=1, max_length=200)
+    snapshots: list[str] = Field(min_length=1, max_length=10000)
+
+
+class Delete(BaseModel):
+    snapshots: list[str] = Field(min_length=1, max_length=10000)
 
 
 class Report(BaseModel):
@@ -186,6 +196,14 @@ def build(data, require, port, web_cert):
         unlocked.pop(cid, None)
         return {"ok": True}
 
+    @ui.post("/server/sources/{cid}/delete")
+    def delete_encrypted(cid: str, body: Delete):
+        """Only for someone signed in to the server. A client must never be able to delete backups."""
+        client_row(cid)
+        repo = engine_for(cid)
+        guarded(repo.delete, body.snapshots)
+        return {"ok": True}
+
     @ui.get("/server")
     def overview():
         adopt_unknown()
@@ -254,7 +272,26 @@ def build(data, require, port, web_cert):
             raise HTTPException(401, "Unknown client")
         return rows[0]
 
-    receiving = {}
+    receiving, converting = {}, set()
+
+    def job_store(client, uid, name):
+        known = [f for i, _, f in readable_jobs(client["id"]) if i == uid]
+        return Readable(known[0] if known else new_folder(client, uid, name))
+
+    @public.post("/readable/{uid}/convert")
+    def convert_job(uid: str, body: Convert, request: Request):
+        """The client sends its key for this. It is used for this request only and not kept."""
+        client = agent(request)
+        if not re.fullmatch(r"[0-9a-f]{8}", uid):
+            raise HTTPException(400, "Invalid job")
+        repo, mine = Restic(os.path.join(storage, client["id"]), body.recovery_key), (client["id"], uid)
+        guarded(repo.check_connection)
+        lock = receiving.get(mine)
+        if mine in converting or (lock and lock.locked()):
+            raise HTTPException(409, "The server is still busy with the last attempt. Try again shortly")
+        converting.add(mine)
+        return StreamingResponse(convert.stream(repo, set(body.snapshots), job_store(client, uid, body.name), browser.root,
+                                                lambda: converting.discard(mine)), media_type="application/x-ndjson")
 
     @public.websocket("/readable/{uid}")
     async def receive(ws: WebSocket, uid: str, name: str):
@@ -266,12 +303,11 @@ def build(data, require, port, web_cert):
             return await ws.close(1008)
         await ws.accept()
         lock = receiving.setdefault((client["id"], uid), asyncio.Lock())
-        if lock.locked():
+        if lock.locked() or (client["id"], uid) in converting:
             await ws.send_text(json.dumps({"type": "failed", "message": "The server is still tidying up the last attempt. Try again shortly"}))
         else:
             async with lock:
-                known = [f for i, _, f in readable_jobs(client["id"]) if i == uid]
-                await tunnel.receive(ws, Readable(known[0] if known else new_folder(client, uid, name)))
+                await tunnel.receive(ws, job_store(client, uid, name))
         try:
             await ws.close()
         except RuntimeError:

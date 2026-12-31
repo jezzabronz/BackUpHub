@@ -176,7 +176,7 @@ class E2E(unittest.TestCase):
         job = {"name": "one", "kind": "readable", "paths": ["/docs"], "schedule": {"freq": "daily", "time": "02:00"}}
         jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
         self.assertEqual(self.run_job(jid)["status"], "ok")
-        self.assertEqual(self.c.put(f"/client/jobs/{jid}", json={**job, "kind": "encrypted"}).status_code, 400)
+        self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "kind": "encrypted"}))
         self.assertEqual(self.c.put("/client/jobs/99", json=job).status_code, 404)
         self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "name": "two", "excludes": ["*.txt"]}))
         shown = self.ok(self.c.get("/client"))["jobs"][0]
@@ -215,6 +215,66 @@ class E2E(unittest.TestCase):
         found = self.ok(self.c.get(f"{base}/versions", params={"path": "/docs/v.txt"}))
         self.assertEqual([self.c.get(f"{base}/{v['snapshot']}/download", params={"path": "/docs/v.txt"}).text for v in found], ["second!", "first"])
         self.assertEqual(self.c.get(f"{base}/versions", params={"path": "/docs/../x"}).status_code, 400)
+
+    def test_unencrypt_a_job(self):
+        self.pair()
+        job = {"name": "mine", "kind": "encrypted", "paths": ["/docs"]}
+        jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
+        other = self.ok(self.c.post("/client/jobs", json={**job, "name": "other"}))["id"]
+        big = os.urandom(3_000_000)
+        with open(f"{self.t}/host/docs/big", "wb") as f:
+            f.write(big)
+        for text in ("one", "second"):
+            with open(f"{self.t}/host/docs/v.txt", "w") as f:
+                f.write(text)
+            self.run_job(jid)
+            time.sleep(1.1)
+        kept = self.run_job(other)["snapshot"]
+        self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "kind": "readable", "unencrypt": True}))
+        time.sleep(1.1)
+        r = self.run_job(jid)
+        self.assertEqual(r["status"], "ok", r)
+        # Three dated folders, with the unchanged file stored once, and nothing left over.
+        client = self.ok(self.s.get("/server"))["clients"][0]
+        top = f"{self.t}/storage/readable/home-{client['id']}/mine-{client['readable'][0]['id']}"
+        names = sorted(os.listdir(top))
+        self.assertEqual((len(names), names[-1]), (3, r["snapshot"]))
+        self.assertEqual([open(f"{top}/{n}/docs/v.txt").read() for n in names], ["one", "second", "second"])
+        self.assertEqual(open(f"{top}/{names[0]}/docs/big", "rb").read(), big)
+        self.assertEqual(len({os.stat(f"{top}/{n}/docs/big").st_ino for n in names}), 1)
+        found = self.ok(self.c.get(f"/client/sources/{jid}/versions", params={"path": "/docs/v.txt"}))
+        self.assertEqual([v["size"] for v in found], [6, 3])
+        # It happens once only.
+        time.sleep(1.1)
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual(len(os.listdir(top)), 4)
+        # Deleting the encrypted copies needs the server's page and the key, and leaves other jobs alone.
+        src = f"/server/sources/{client['id']}"
+        old = [n["id"] for n in self.ok(self.c.get("/client/sources/remote/snapshots")) if n["name"] == "mine"]
+        self.assertEqual(len(old), 2)
+        self.assertEqual(self.s.post(f"{src}/delete", json={"snapshots": old}).status_code, 423)
+        self.ok(self.s.post(f"{src}/unlock", json={"recovery_key": self.key}))
+        self.ok(self.s.post(f"{src}/delete", json={"snapshots": old}))
+        self.assertEqual([n["id"] for n in self.ok(self.c.get("/client/sources/remote/snapshots"))], [kept])
+        self.assertEqual(self.run_job(other)["status"], "ok")
+        self.assertEqual(len(os.listdir(top)), 4)
+
+    def test_failed_unencrypt_does_not_stop_the_backup(self):
+        self.pair()
+        job = {"name": "mine", "kind": "encrypted", "paths": ["/docs"]}
+        jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
+        self.run_job(jid)
+        self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "kind": "readable", "unencrypt": True}))
+        with sqlite3.connect(f"{self.cd}/client.db", timeout=10) as db:
+            real = db.execute("SELECT v FROM settings WHERE k='key'").fetchone()[0]
+            db.execute("UPDATE settings SET v='\"wrong\"' WHERE k='key'")
+        r = self.run_job(jid)
+        self.assertEqual((r["status"], "not unencrypted yet" in r["message"], bool(r["snapshot"])), ("warning", True, True), r)
+        with sqlite3.connect(f"{self.cd}/client.db", timeout=10) as db:
+            db.execute("UPDATE settings SET v=? WHERE k='key'", (real,))
+        time.sleep(1.1)
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual(len(self.ok(self.c.get(f"/client/sources/{jid}/snapshots"))), 3)
 
     def viewing(self, kind):
         self.pair()

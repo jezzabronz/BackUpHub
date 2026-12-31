@@ -133,6 +133,36 @@ class Restic:
             args += ["--include", re.sub(r"([\\*?\[\]])", r"\\\1", relative)]
         self._run(*args)
 
+    def size(self, snapshot):
+        """Bytes this snapshot takes up once restored."""
+        return json.loads(self._run("stats", _id(snapshot)))["total_size"]
+
+    def unpack(self, snapshot, target, root, on_progress):
+        """Like restore, for everything below root. on_progress(bytes done, total) may raise an exception to stop it."""
+        with subprocess.Popen([*self.base, "restore", f"{_id(snapshot)}:{root}", "--target", target], env=self.env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
+            messages = []
+            try:
+                for line in p.stdout:
+                    try:
+                        m = json.loads(line)
+                    except ValueError:
+                        messages.append(line.strip())
+                        continue
+                    if m.get("message_type") == "status":
+                        on_progress(m.get("bytes_restored", 0), m.get("total_bytes", 0))
+                    elif m.get("message_type") in ("error", "exit_error"):
+                        messages.append(line.strip())
+            except BaseException:
+                p.kill()
+                raise
+        if p.returncode:
+            raise ResticError("\n".join(messages)[:2000] or f"restic exited with {p.returncode}")
+
+    def delete(self, snapshots):
+        """Deletes these for good and frees their space. Only works on the server, because clients may only add."""
+        self._run("forget", "--prune", *[_id(s) for s in snapshots if s != "latest"])
+
     def forget(self, snapshot):
         if snapshot == "latest":
             raise ResticError("Deleting needs an explicit snapshot id")

@@ -104,6 +104,8 @@ Choose **Open** beside a file, or beside one of its versions. It opens in a new 
 
 Both are encrypted on the way to the server. Encrypted is better for big files that change a little each time, such as VM disks. For readable backups, the server's disk needs a Linux filesystem such as ext4, Btrfs or ZFS. Before a readable backup starts, the server checks that it fits.
 
+**To unencrypt a job later**, choose **Edit** and set **Storage** to **Readable, on the server**. New backups are then readable. Leave **Also unencrypt the backups already made** ticked to turn the older ones into dated folders too. This happens on the server at the start of the next backup, needs room for a full copy, and sends the recovery key to the server for that one use. The encrypted copies stay until you delete them: on the server's page, open the client with its recovery key and choose **Delete encrypted backups**. A client can never delete them.
+
 Then add your bigger folders. The first backup copies everything, and later ones send only changes. A backup missed because the machine was off runs when it is back on.
 
 ## 4. Home Assistant and phone alerts
