@@ -1,0 +1,127 @@
+"""Encrypted storage: a thin wrapper around restic."""
+import datetime
+import json
+import os
+import re
+import subprocess
+
+
+class ResticError(Exception):
+    pass
+
+
+class Restic:
+    archives = True
+
+    def __init__(self, repo, password, cacert=None, cache_dir=None, connect_timeout=30):
+        self.connect_timeout = connect_timeout
+        # Secrets go through the environment so they never show in `ps`.
+        self.env = {**os.environ, "RESTIC_REPOSITORY": repo, "RESTIC_PASSWORD": password}
+        self.base = ["restic", "--json"]
+        if cacert:
+            self.base += ["--cacert", cacert]
+        self.base += ["--cache-dir", cache_dir] if cache_dir else ["--no-cache"]
+
+    def _run(self, *args, timeout=None):
+        try:
+            p = subprocess.run([*self.base, *args], env=self.env, capture_output=True,
+                               text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            err = e.stderr or ""
+            if isinstance(err, bytes):
+                err = err.decode(errors="replace")
+            raise ResticError(f"Storage did not respond in {timeout}s. {err.strip()}") from None
+        if p.returncode:
+            raise ResticError(p.stderr.strip() or f"restic exited with {p.returncode}")
+        return p.stdout
+
+    def init(self):
+        self._run("init", timeout=self.connect_timeout)
+
+    def check_connection(self):
+        """restic retries for many minutes by itself, so find problems quickly first."""
+        self._run("cat", "config", timeout=self.connect_timeout)
+
+    def backup(self, paths, excludes=(), on_progress=None, tag=None):
+        """Returns (summary, warnings). Unreadable files are warnings, never silent."""
+        self.check_connection()
+        args = [*self.base, "backup"]
+        if tag:
+            args += ["--tag", tag.replace(",", " ")]
+        for e in excludes:
+            args += ["--exclude", e]
+        p = subprocess.Popen([*args, "--", *paths], env=self.env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        summary, messages = None, []
+        with p:
+            for line in p.stdout:
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    messages.append(line.strip())
+                    continue
+                kind = m.get("message_type")
+                if kind == "summary":
+                    summary = m
+                elif kind == "status":
+                    if on_progress:
+                        on_progress(m)
+                elif kind in ("error", "exit_error"):
+                    messages.append(line.strip())
+        code = p.returncode
+        if code not in (0, 3) or summary is None:
+            raise ResticError("\n".join(messages) or f"restic exited with {code}")
+        if code == 3 and not messages:
+            messages.append("Some files could not be read")
+        return summary, messages
+
+    def snapshots(self):
+        return json.loads(self._run("snapshots", timeout=self.connect_timeout)) or []
+
+    def listing(self, show_path):
+        """Snapshots, newest first, in the form the web page uses."""
+        return [{"id": s["id"], "time": datetime.datetime.fromisoformat(s["time"]).timestamp(),
+                 "name": ", ".join(s.get("tags") or []), "paths": [show_path(p) for p in s["paths"]], "status": "ok"}
+                for s in sorted(self.snapshots(), key=lambda s: s["time"], reverse=True)]
+
+    def ls(self, snapshot, path="/"):
+        path = "/" + path.strip("/")
+        out = []
+        for line in self._run("ls", _id(snapshot), path).splitlines():
+            n = json.loads(line)
+            if "path" in n and "name" in n and os.path.dirname(n["path"]) == path and n["path"] != path:
+                out.append({k: n.get(k) for k in ("name", "path", "type", "size", "mtime")})
+        return sorted(out, key=lambda n: (n["type"] != "dir", n["name"].lower()))
+
+    def open_file(self, snapshot, path):
+        """Popen whose stdout is the decrypted file. The caller must check its exit code."""
+        return subprocess.Popen([*self.base, "dump", _id(snapshot), path], env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def open_archive(self, snapshot, path, kind, root=""):
+        return subprocess.Popen([*self.base, "dump", "--archive", kind, f"{_id(snapshot)}:{root}" if root else _id(snapshot),
+                                 path[len(root):] or "/"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def restore(self, snapshot, path, target, root=""):
+        """root is a leading folder to leave out of the restored layout."""
+        self.check_connection()
+        args = ["restore", f"{_id(snapshot)}:{root}" if root else _id(snapshot), "--target", target]
+        relative = path[len(root):].rstrip("/")
+        if relative:
+            args += ["--include", re.sub(r"([\\*?\[\]])", r"\\\1", relative)]
+        self._run(*args)
+
+    def forget(self, snapshot):
+        if snapshot == "latest":
+            raise ResticError("Deleting needs an explicit snapshot id")
+        self.check_connection()
+        self._run("forget", _id(snapshot))
+        # restic exits 0 even when an append-only server refuses, so look for ourselves.
+        if any(s["id"].startswith(snapshot) for s in self.snapshots()):
+            raise ResticError("The server refused to delete this snapshot")
+
+
+def _id(snapshot):
+    if not re.fullmatch(r"[0-9a-f]{8,64}|latest", snapshot):
+        raise ResticError("Invalid snapshot id")
+    return snapshot

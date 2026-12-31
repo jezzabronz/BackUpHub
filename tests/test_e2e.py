@@ -1,0 +1,179 @@
+"""A real client and server, each in its own process, talking over TLS."""
+import io, os, sqlite3, subprocess, sys, tempfile, time, unittest, zipfile
+import httpx
+
+PW = "correct horse battery"
+
+
+class E2E(unittest.TestCase):
+    def start(self, role, port, **env):
+        data = f"{self.t}/{role}"
+        p = subprocess.Popen([sys.executable, "-m", "app"], env={
+            **os.environ, "HUB_ROLE": role, "HUB_PORT": str(port), "HUB_DATA": data, **env})
+        self.addCleanup(p.wait)
+        self.addCleanup(p.terminate)
+        c = httpx.Client(base_url=f"https://127.0.0.1:{port}/api", verify=False, timeout=40)
+        self.addCleanup(c.close)
+        for _ in range(100):
+            try:
+                c.get("/state")
+                break
+            except httpx.ConnectError:
+                time.sleep(0.1)
+        return c, data
+
+    def ok(self, r):
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def setup_login(self, c, data):
+        self.assertEqual(c.post("/setup", json={"code": "wrong", "password": PW}).status_code, 401)
+        with open(f"{data}/setup-code") as f:
+            self.ok(c.post("/setup", json={"code": f.read(), "password": PW}))
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp()
+        for d in ("host/docs/sub", "plain", "targets/usb", "storage"):
+            os.makedirs(f"{self.t}/{d}")
+        with open(f"{self.t}/host/docs/sub/été #1.txt", "w") as f:
+            f.write("version one")
+        self.s, sd = self.start("server", 9443, HUB_STORAGE=f"{self.t}/storage",
+                                HUB_HOST_ROOT=f"{self.t}/host", HUB_TARGETS=f"{self.t}/targets")
+        self.c, cd = self.start("client", 9444, HUB_HOST_ROOT=f"{self.t}/host", HUB_PLAIN=f"{self.t}/plain",
+                                HUB_TARGETS=f"{self.t}/targets")
+        self.setup_login(self.s, sd)
+        self.setup_login(self.c, cd)
+        self.cd = cd
+
+    def pair(self):
+        self.ok(self.s.put("/server/address", json={"address": "127.0.0.1"}))
+        code = self.ok(self.s.post("/server/invites", json={"name": "home"}))["code"]
+        self.key = self.ok(self.c.post("/client/pair", json={"code": code}))["recovery_key"]
+        self.assertGreater(len(self.key), 30)
+        return code
+
+    def run_job(self, jid):
+        run = self.ok(self.c.post(f"/client/jobs/{jid}/run"))["run"]
+        for _ in range(200):
+            r = next(r for r in self.ok(self.c.get("/client"))["runs"] if r["id"] == run)
+            if r["status"] != "running":
+                return r
+            time.sleep(0.1)
+        self.fail("backup did not finish")
+
+    def roundtrip(self, kind):
+        jid = self.ok(self.c.post("/client/jobs", json={"name": kind, "kind": kind, "paths": ["/docs"]}))["id"]
+        r = self.run_job(jid)
+        self.assertEqual(r["status"], "ok", r)
+        self.check_files(self.c, f"/client/sources/{jid}", r["snapshot"])
+        return jid
+
+    def check_files(self, c, source, snap):
+        file = "/docs/sub/été #1.txt"
+        self.assertIn(snap, [s["id"] for s in self.ok(c.get(f"{source}/snapshots"))])
+        base = f"{source}/{snap}"
+        self.assertEqual([n["path"] for n in self.ok(c.get(f"{base}/files", params={"path": "/docs/sub"}))], [file])
+        self.assertEqual(c.get(f"{base}/download", params={"path": file}).text, "version one")
+        self.assertEqual(c.get(f"{base}/files", params={"path": "/../.."}).status_code, 400)
+        folder = "out-" + source.replace("/", "-")
+        where = f"{self.t}/targets/usb/{folder}"
+        self.assertEqual(c.post(f"{base}/restore", json={"path": file, "target": "usb", "folder": "../x"}).status_code, 400)
+        self.assertEqual(c.post(f"{base}/restore", json={"path": file, "target": "nope"}).status_code, 400)
+        body = {"path": file, "target": "usb", "folder": folder}
+        self.ok(c.post(f"{base}/restore", json=body))
+        for _ in range(200):
+            r = self.ok(c.get("/restores"))[0]
+            if r["status"] != "running":
+                break
+            time.sleep(0.1)
+        self.assertEqual(r["status"], "ok", r)
+        found = [os.path.relpath(f"{d}/{f}", where) for d, _, fs in os.walk(where) for f in fs]
+        self.assertIn(found, (["docs/sub/été #1.txt"], ["été #1.txt"]))
+        self.assertEqual(c.post(f"{base}/restore", json=body).status_code, 409)
+
+    def test_encrypted_pair_backup_restore_revoke(self):
+        self.pair()
+        jid = self.roundtrip("encrypted")
+        for _ in range(50):
+            client = self.ok(self.s.get("/server"))["clients"][0]
+            if client["last_status"]:
+                break
+            time.sleep(0.1)
+        self.assertIn('"ok"', client["last_status"])
+        self.ok(self.s.delete(f"/server/clients/{client['id']}"))
+        self.assertEqual(self.run_job(jid)["status"], "failed")
+
+    def test_plain_backup_restore(self):
+        self.roundtrip("plain")
+
+    def test_missing_folder_fails_loudly(self):
+        jid = self.ok(self.c.post("/client/jobs", json={"name": "x", "kind": "plain", "paths": ["/nope"]}))["id"]
+        r = self.run_job(jid)
+        self.assertEqual(r["status"], "failed")
+        self.assertIn("/nope", r["message"])
+
+    def test_access_control(self):
+        code = self.pair()
+        self.assertEqual(self.c.post("/client/pair", json={"code": code}).status_code, 409)
+        with httpx.Client(verify=False, timeout=20) as anon:
+            for method, url in (("GET", "9443/api/server"), ("POST", "9443/api/server/invites"), ("GET", "9444/api/client"),
+                                ("GET", "9444/api/client/files"), ("GET", "9444/api/client/recovery-key"),
+                                ("POST", "9443/api/agent/report")):
+                kw = {"json": {"name": "x", "status": "ok", "job": "x"}} if method == "POST" else {}
+                self.assertEqual(anon.request(method, f"https://127.0.0.1:{url}", **kw).status_code, 401, url)
+            import base64, json
+            secret = json.loads(base64.urlsafe_b64decode(code))["s"]
+            r = anon.post("https://127.0.0.1:9443/api/agent/pair", json={"secret": secret})
+            self.assertEqual(r.status_code, 403)
+            codes = [anon.post("https://127.0.0.1:9444/api/login", json={"password": "x"}).status_code for _ in range(6)]
+            self.assertEqual(codes, [401] * 5 + [429])
+
+    def test_recovery_after_client_dies(self):
+        self.pair()
+        self.roundtrip("encrypted")
+        cid = self.ok(self.s.get("/server"))["clients"][0]["id"]
+        src = f"/server/sources/{cid}"
+        self.assertEqual(self.s.get(f"{src}/snapshots").status_code, 423)
+        self.assertEqual(self.s.post(f"{src}/unlock", json={"recovery_key": "wrong"}).status_code, 400)
+        self.ok(self.s.post(f"{src}/unlock", json={"recovery_key": f" {self.key}\n"}))
+        snap = self.ok(self.s.get(f"{src}/snapshots"))[0]
+        self.assertEqual((snap["name"], snap["paths"]), ("encrypted", ["/docs"]))
+        self.check_files(self.s, src, snap["id"])
+        z = self.s.get(f"{src}/{snap['id']}/download", params={"path": "/docs", "archive": "zip"})
+        with zipfile.ZipFile(io.BytesIO(z.content)) as f:
+            self.assertEqual([f.read(n) for n in f.namelist() if n.endswith("#1.txt")], [b"version one"])
+        self.ok(self.s.post(f"{src}/lock"))
+        self.assertEqual(self.s.get(f"{src}/snapshots").status_code, 423)
+        # A brand new machine takes over, and the old one is cut off.
+        code = self.ok(self.s.post(f"/server/clients/{cid}/replace"))["code"]
+        new, nd = self.start("client", 9445, HUB_DATA=f"{self.t}/client2", HUB_HOST_ROOT=f"{self.t}/host",
+                             HUB_PLAIN=f"{self.t}/plain", HUB_TARGETS=f"{self.t}/targets")
+        self.setup_login(new, f"{self.t}/client2")
+        self.assertEqual(new.post("/client/pair", json={"code": code}).status_code, 400)
+        self.ok(new.post("/client/pair", json={"code": code, "recovery_key": self.key}))
+        self.check_files(new, "/client/sources/remote", snap["id"])
+        self.assertEqual(self.c.get("/client/sources/remote/snapshots").status_code, 400)
+
+    def test_server_database_lost(self):
+        self.pair()
+        self.roundtrip("encrypted")
+        s2, _ = self.start("server", 9446, HUB_DATA=f"{self.t}/server2", HUB_STORAGE=f"{self.t}/storage", HUB_STORE_PORT="8201",
+                           HUB_HOST_ROOT=f"{self.t}/host", HUB_TARGETS=f"{self.t}/targets")
+        self.setup_login(s2, f"{self.t}/server2")
+        cid = self.ok(s2.get("/server"))["clients"][0]["id"]
+        self.ok(s2.post(f"/server/sources/{cid}/unlock", json={"recovery_key": self.key}))
+        self.assertEqual(len(self.ok(s2.get(f"/server/sources/{cid}/snapshots"))), 1)
+
+    def test_schedule_runs_by_itself(self):
+        jid = self.ok(self.c.post("/client/jobs", json={"name": "s", "kind": "plain", "paths": ["/docs"]}))["id"]
+        self.assertEqual(self.c.put(f"/client/jobs/{jid}/schedule", json={"freq": "weekly"}).status_code, 422)
+        self.ok(self.c.put(f"/client/jobs/{jid}/schedule", json={"freq": "daily", "time": "02:00"}))
+        time.sleep(6)
+        d = self.ok(self.c.get("/client"))
+        self.assertEqual(d["runs"], [])
+        self.assertGreater(d["jobs"][0]["next"], time.time())
+        # Pretend the schedule was set days ago, as if this machine had been off since.
+        with sqlite3.connect(f"{self.cd}/client.db", timeout=10) as db:
+            db.execute("UPDATE jobs SET schedule_set=0")
+        time.sleep(12)
+        self.assertEqual([r["status"] for r in self.ok(self.c.get("/client"))["runs"]], ["ok"])

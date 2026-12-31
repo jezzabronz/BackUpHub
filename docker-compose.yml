@@ -1,0 +1,20 @@
+# Client: the machine being backed up. Everything else is configured in the web page.
+services:
+  backup-hub:
+    build: .
+    image: backup-hub
+    container_name: backup-hub
+    restart: unless-stopped
+    environment:
+      HUB_ROLE: client
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./data:/data
+      - ${PLAIN_PATH:-./plain}:/plain    # plain backups: best on a different disk from the originals
+      - /:/host:ro,rslave                # read-only view of this machine
+      - /etc/localtime:/etc/localtime:ro # schedules use this machine's time
+      # Places you can restore to
+      - ./restore:/targets/restore
+      - /mnt:/targets/mnt:rslave
+      - /media:/targets/media:rslave

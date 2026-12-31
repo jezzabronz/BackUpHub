@@ -1,0 +1,24 @@
+# Server: stores encrypted backups. Set STORAGE_PATH in .env first (see README.md).
+services:
+  backup-hub:
+    build: .
+    image: backup-hub
+    container_name: backup-hub
+    restart: unless-stopped
+    environment:
+      HUB_ROLE: server
+    ports:
+      - "8443:8443"
+      - "8200:8200"
+    volumes:
+      - ./data:/data
+      - type: bind
+        source: ${STORAGE_PATH:?Set STORAGE_PATH in .env}
+        target: /storage
+        bind:
+          create_host_path: false        # a missing disk stops the container instead of filling the system disk
+      - /etc/localtime:/etc/localtime:ro
+      # Places you can restore to
+      - ./restore:/targets/restore
+      - /mnt:/targets/mnt:rslave
+      - /media:/targets/media:rslave

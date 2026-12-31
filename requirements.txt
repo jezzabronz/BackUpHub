@@ -1,0 +1,7 @@
+fastapi
+uvicorn[standard]
+httpx
+jinja2
+python-multipart
+argon2-cffi
+cryptography
