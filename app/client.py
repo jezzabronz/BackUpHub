@@ -15,6 +15,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from . import monitor
 from .browser import Browser
 from .core import DB
 from .encrypted import Restic, ResticError
@@ -58,7 +59,7 @@ def fetch_cert(host, port, fingerprint):
     return ssl.DER_cert_to_PEM_cert(der)
 
 
-def build(data, require):
+def build(data, require, port, web_cert_path):
     browser = Browser()
     inside, outside = browser.inside, browser.outside
     plain_root = os.environ.get("HUB_PLAIN", "/plain")
@@ -87,17 +88,71 @@ def build(data, require):
     def engine(j):
         return restic() if j["kind"] == "encrypted" else Plain(os.path.join(plain_root, str(j["id"])))
 
-    def report(j, status, message):
+    contact = {"ok_at": time.time(), "error": "", "reply": None}
+    wake, stopping = threading.Event(), threading.Event()
+
+    def job_status(j):
+        """Uses the last finished run, so a retry in progress does not hide a failure."""
+        done = db.q("SELECT * FROM runs WHERE job=? AND status!='running' ORDER BY id DESC LIMIT 1", j["id"])
+        good = db.q("SELECT max(finished) AS t FROM runs WHERE job=? AND status IN ('ok','warning')", j["id"])[0]["t"]
+        running = bool(db.q("SELECT 1 FROM runs WHERE job=? AND status='running'", j["id"]))
+        schedule, now = Schedule(**j["schedule"]), datetime.datetime.now()
+        late, _ = around(schedule, now - datetime.timedelta(hours=2))
+        _, following = around(schedule, now)
+        overdue = bool(late and not running and late.timestamp() > j["schedule_set"] and (good or 0) < late.timestamp())
+        last = done[0] if done else {}
+        return {"id": j["id"], "name": j["name"], "kind": j["kind"],
+                "status": "running" if running else last.get("status", "never"), "failing": last.get("status") == "failed",
+                "overdue": overdue, "message": (last.get("message") or "")[:500], "last_run": last.get("finished"),
+                "last_success": good, "next": following and following.timestamp()}
+
+    def all_jobs():
+        return [job_status(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")]
+
+    def check_in():
+        """Tell the server how things are. This is also how each side notices the other has gone."""
         s = db.get("server")
         if not s:
             return
         try:
             with httpx.Client(verify=pinned_context(s["web_cert"]), timeout=10) as c:
-                c.post(f"https://{s['host']}:{s['port']}/api/agent/report",
-                       headers={"Authorization": f"Bearer {s['token']}"},
-                       json={"status": status, "job": j["name"], "message": message[:500]}).raise_for_status()
-        except httpx.HTTPError as e:
-            print(f"Could not report to the server: {type(e).__name__}", flush=True)
+                r = c.post(f"https://{s['host']}:{s['port']}/api/agent/report",
+                           headers={"Authorization": f"Bearer {s['token']}"}, json={"jobs": all_jobs()})
+            if r.status_code == 401:
+                contact.update(error="the server no longer accepts this machine", ok_at=0)
+                return
+            r.raise_for_status()
+            contact.update(ok_at=time.time(), error="", reply=r.json())
+        except (OSError, ValueError, httpx.HTTPError) as e:
+            contact["error"] = type(e).__name__
+
+    def heartbeat():
+        while not stopping.is_set():
+            try:
+                check_in()
+            except Exception as e:
+                print(f"Check-in problem: {e!r}", flush=True)
+            wake.wait(float(os.environ.get("HUB_HEARTBEAT", "60")))
+            wake.clear()
+
+    def status():
+        jobs, warn, s = all_jobs(), db.get("storage_warn"), db.get("server")
+        out = {"jobs": jobs, "problems": monitor.job_problems(jobs), "server": None, "storage": None, "plain_storage": None}
+        if s:
+            connected = time.time() - contact["ok_at"] <= monitor.CONTACT_GRACE
+            out["server"] = {"address": s["host"], "connected": connected, "last_contact": contact["ok_at"] or None}
+            if not connected:
+                out["problems"].append(f"Cannot reach the backup server at {s['host']}" + (f" ({contact['error']})" if contact["error"] else ""))
+            reply = contact["reply"]
+            if reply:
+                out["storage"] = reply["storage"]
+                out["problems"] += monitor.low_disk("Backup server storage", reply["storage"])
+                if connected and not reply["store_running"]:
+                    out["problems"].append("The storage service on the backup server is not running")
+        if any(j["kind"] == "plain" for j in jobs):
+            out["plain_storage"] = monitor.disk(plain_root, warn)
+            out["problems"] += monitor.low_disk("Plain backup disk", out["plain_storage"])
+        return out
 
     def execute(j, run):
         snapshot, message = None, ""
@@ -121,7 +176,7 @@ def build(data, require):
             progress.pop(run, None)
         db.q("UPDATE runs SET finished=?, status=?, snapshot=?, message=? WHERE id=?",
              time.time(), status, snapshot, message, run)
-        report(j, status, message)
+        wake.set()
 
     def launch(j):
         """Start a job, or return None if another is still running."""
@@ -142,7 +197,7 @@ def build(data, require):
     @ui.get("/client")
     def overview():
         s = db.get("server")
-        return {"server": s and {"host": s["host"], "id": s["id"]},
+        return {"server": s and {"host": s["host"], "id": s["id"]}, "problems": status()["problems"],
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
@@ -188,6 +243,8 @@ def build(data, require):
                         raise HTTPException(400, f"Could not open the old backups. Check the recovery key, then make a new code. {e}") from None
                     raise HTTPException(502, f"Could not create the storage: {e}") from None
                 time.sleep(0.3)
+        contact.update(ok_at=time.time(), error="", reply=None)
+        wake.set()
         return {"recovery_key": db.get("key")}
 
     @ui.get("/client/recovery-key")
@@ -240,8 +297,6 @@ def build(data, require):
 
     browser.attach(ui, "/client/sources/{src}", engine_for, snapshots_for)
 
-    stopping = threading.Event()
-
     def scheduler():
         while not stopping.wait(5):
             try:
@@ -256,4 +311,10 @@ def build(data, require):
                 print(f"Scheduler problem: {e!r}", flush=True)
 
     threading.Thread(target=scheduler, daemon=True).start()
-    return [ui], stopping.set
+    threading.Thread(target=heartbeat, daemon=True).start()
+
+    def stop():
+        stopping.set()
+        wake.set()
+
+    return [ui, *monitor.routers(db, require, "client", port, web_cert_path, status)], stop

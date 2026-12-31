@@ -1,9 +1,8 @@
 # Client: the machine being backed up. Everything else is configured in the web page.
 services:
-  backup-hub:
-    build: .
-    image: backup-hub
-    container_name: backup-hub
+  backuphub:
+    image: ghcr.io/jezzabronz/backuphub:latest
+    container_name: backuphub
     restart: unless-stopped
     environment:
       HUB_ROLE: client

@@ -18,16 +18,16 @@ def main():
     os.makedirs(data, mode=0o700, exist_ok=True)
     crt, key = os.path.join(data, "web.crt"), os.path.join(data, "web.key")
     if not (os.path.exists(crt) and os.path.exists(key)):
-        certs.create(crt, key, "backup-hub")
+        certs.create(crt, key, "backuphub")
     auth, require = auth_router(DB(os.path.join(data, "auth.db")), data, role)
-    routers, stop = server.build(data, require, port, crt) if role == "server" else client.build(data, require)
+    routers, stop = server.build(data, require, port, crt) if role == "server" else client.build(data, require, port, crt)
 
     @asynccontextmanager
     async def lifespan(_):
         yield
         stop()
 
-    app = FastAPI(title="Backup Hub", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app = FastAPI(title="BackUpHub", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     for r in (auth, *routers):
         app.include_router(r)
     static = os.path.join(os.path.dirname(__file__), "static")

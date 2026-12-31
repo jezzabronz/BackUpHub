@@ -1,9 +1,8 @@
-# Server: stores encrypted backups. Set STORAGE_PATH in .env first (see README.md).
+# Server: stores encrypted backups. Set STORAGE_PATH in .env first (see the README).
 services:
-  backup-hub:
-    build: .
-    image: backup-hub
-    container_name: backup-hub
+  backuphub:
+    image: ghcr.io/jezzabronz/backuphub:latest
+    container_name: backuphub
     restart: unless-stopped
     environment:
       HUB_ROLE: server

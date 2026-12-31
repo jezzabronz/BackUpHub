@@ -72,7 +72,7 @@ async function guidePage() {
         step("Unmount before unplugging.", code("sudo umount /mnt/recovery")),
         para("Linux owners and permissions need a Linux filesystem such as ext4 or Btrfs. FAT, exFAT and most network shares cannot keep them.")),
       el("h3", { textContent: "C. Move to a replacement machine" }),
-      el("ol", {}, step("Install Linux, Docker and Backup Hub on the new machine.", para("Follow the client steps in the project README, open its web page and finish setup.")),
+      el("ol", {}, step("Install Linux, Docker and BackUpHub on the new machine.", para("Follow the client steps at github.com/jezzabronz/BackUpHub, open its web page and finish setup.")),
         step("Make a code here.", para("On the server page, choose Replace this machine beside the old one. The old machine is cut off when the code is used.")),
         step("Pair the new machine.", para("Paste the code and the recovery key into its web page.")),
         step("Restore.", para("On the new machine, choose Browse all backups. Restore to a folder first, check it, then move files into place. Do not copy old system folders such as /etc, /usr or /boot over a new installation.")),
@@ -80,11 +80,11 @@ async function guidePage() {
         step("Create the backup jobs and schedules again.", para("They are not carried over. New backups join the existing history, so unchanged data is not sent again.")))),
     card("If this web page is not available",
       el("h3", { textContent: "Forgotten server password" }),
-      para("In the backup-hub folder on this server, reset only the login. Backups and clients are not affected. A new setup code appears in the log."),
-      code("docker compose -f docker-compose.server.yml down\nsudo rm data/auth.db\ndocker compose -f docker-compose.server.yml up -d\ndocker logs backup-hub"),
+      para("In the backuphub folder on this server, reset only the login. Backups and clients are not affected. A new setup code appears in the log."),
+      code("docker compose down\nsudo rm data/auth.db\ndocker compose up -d\ndocker logs backuphub"),
       el("h3", { textContent: "This server's system disk died too" }),
-      para("Connect the backup disks to any Linux machine, install Backup Hub there as a server and point it at the same storage folder. The old backups are listed as Found on disk. The recovery key opens them."),
-      el("h3", { textContent: "Without Backup Hub at all" }),
+      para("Connect the backup disks to any Linux machine, install BackUpHub there as a server and point it at the same storage folder. The old backups are listed as Found on disk. The recovery key opens them."),
+      el("h3", { textContent: "Without BackUpHub at all" }),
       para("The backups are standard restic repositories. Install restic and use the recovery key as the password. There is one folder per client inside the storage folder. Everything is under /host in the backup:"),
       code("sudo restic -r /STORAGE_FOLDER/" + id + " snapshots\nsudo restic -r /STORAGE_FOLDER/" + id + " restore latest:/host --target /mnt/recovery"),
       para("latest is the newest backup of any job. If there are several jobs, use an ID from the snapshots list.")));
@@ -117,7 +117,7 @@ async function serverPage() {
     const st = c.last_status && JSON.parse(c.last_status);
     return el("div", { className: "item" },
       el("div", {}, el("strong", { textContent: c.name }), soft(c.revoked ? "No longer connected. Its backups are still here." : "Last heard from: " + when(c.last_seen)),
-        st && el("div", { className: st.status, textContent: st.job + ": " + st.status + (st.message ? ". " + st.message : "") })),
+        (st || []).map(j => el("div", { className: j.failing ? "failed" : j.overdue ? "warning" : j.status, textContent: j.name + ": " + j.status + (j.overdue ? ", overdue" : "") + (j.message ? ". " + j.message : "") }))),
       el("div", { className: "row" }, button("Browse and restore", async () => {
         try { await openClient(c); } catch (e) { if (e.status !== 423) throw e; unlockPage(c); }
       }), button("Replace this machine", async () => showCode(await api("POST", "/server/clients/" + c.id + "/replace"),
@@ -132,8 +132,21 @@ async function serverPage() {
       "Paste this into the client. It works once and expires in an hour."), "primary")), out),
     card("Storage", el("div", { textContent: size(s.disk_free) + " free of " + size(s.disk_total) }),
       s.address && el("div", { className: s.store_running ? "ok" : "failed", textContent: s.store_running ? "Ready for backups" : "Storage service is not running" }),
-      addr.node, el("div", { className: "row" }, button("Save address", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); await serverPage(); }))));
+      addr.node, el("div", { className: "row" }, button("Save address", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); await serverPage(); }))),
+    await monitorCard());
   timer = setInterval(async () => { try { fill(await api("GET", "/server")); } catch (e) { say(e.message); } }, 10000);
+}
+
+async function monitorCard() {
+  const s = await api("GET", "/monitor/settings"), out = el("div"), warn = field("Warn when storage is this full (%)", { type: "number", min: 10, max: 99, value: s.storage_warn });
+  return card("Monitoring and phone alerts", soft("Home Assistant can watch this machine and alert your phone about failed or overdue backups, lost connections and low storage. The code can only read status, not your files."),
+    s.last_read && soft("Last read by a monitor: " + when(s.last_read)), warn.node,
+    el("div", { className: "row" }, button("Save", async () => { await api("PUT", "/monitor/settings", { storage_warn: +warn.input.value }); }),
+      button("Create connection code", async () => {
+        if (s.connected && !confirm("The current code will stop working. Make a new one?")) return;
+        const r = await api("POST", "/monitor/code"); s.connected = true;
+        out.replaceChildren(soft("Paste this into the BackUpHub integration in Home Assistant."), code(r.code));
+      })), out);
 }
 
 const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -217,8 +230,9 @@ async function clientPage() {
   clearInterval(timer);
   const s = await api("GET", "/client"), keyOut = el("div"), chosen = new Set(), jobs = el("div"), runs = el("div");
   const showKey = k => keyOut.replaceChildren(soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: k }));
-  const names = {};
+  const names = {}, trouble = el("div");
   const fill = d => {
+    trouble.replaceChildren(...d.problems.map(p => el("div", { className: "failed", textContent: p })));
     d.jobs.forEach(j => names[j.id] = j.name);
     const last = {}; d.runs.forEach(r => last[r.job] ??= r);
     jobs.replaceChildren(...(d.jobs.length ? d.jobs.map(j => {
@@ -237,12 +251,12 @@ async function clientPage() {
     : card("Pair with a server", pairCode.node, recovery.node, el("div", { className: "row" }, button("Pair", async () => { const r = await api("POST", "/client/pair", { code: pairCode.input.value, recovery_key: recovery.input.value }); await clientPage(); main.prepend(card("Recovery key", soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: r.recovery_key }))); }, "primary")));
   const name = field("Name", { placeholder: "Photos" }), kind = field("Storage", {}, "select"), ex = field("Leave out (one pattern per line)", { rows: 3, placeholder: "cache" }, "textarea");
   kind.input.append(el("option", { value: "encrypted", textContent: "Encrypted, on the server" }), el("option", { value: "plain", textContent: "Plain files, on this machine" }));
-  main.replaceChildren(card("Backup jobs", jobs), pairing,
+  main.replaceChildren(card("Backup jobs", trouble, jobs), pairing,
     card("Add a job", name.node, kind.node, el("label", { textContent: "Files and folders" }), ...hostPicker(chosen), ex.node, sched.node, el("div", { className: "row" }, button("Save job", async () => {
       if (!chosen.size) throw new Error("Add at least one file or folder");
       await api("POST", "/client/jobs", { name: name.input.value.trim(), kind: kind.input.value, paths: [...chosen], excludes: ex.input.value.split("\n").map(x => x.trim()).filter(Boolean), schedule: sched.value() });
       await clientPage();
-    }, "primary"))), card("History", runs));
+    }, "primary"))), card("History", runs), await monitorCard());
   timer = setInterval(async () => { try { fill(await api("GET", "/client")); } catch (e) { say(e.message); } }, 3000);
 }
 

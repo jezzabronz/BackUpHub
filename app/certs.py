@@ -15,7 +15,7 @@ def create(cert_path, key_path, address):
         san = x509.IPAddress(ipaddress.ip_address(address))
     except ValueError:
         san = x509.DNSName(address)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "backup-hub")])
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "backuphub")])
     now = datetime.datetime.now(datetime.timezone.utc)
     cert = (
         x509.CertificateBuilder()

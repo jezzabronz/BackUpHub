@@ -1,0 +1,45 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "description": "In the BackUpHub web page, open Monitoring and phone alerts and choose Create connection code.",
+        "data": {"host": "Address", "code": "Connection code"},
+        "data_description": {"host": "The IP address or name of the machine running BackUpHub, without https or a port."}
+      },
+      "reauth_confirm": {
+        "title": "New connection code needed",
+        "description": "The old code no longer works. Create a new one in the BackUpHub web page.",
+        "data": {"code": "Connection code"}
+      }
+    },
+    "error": {
+      "invalid_code": "That is not a BackUpHub connection code. Copy the whole code.",
+      "refused": "This code was replaced by a newer one. Use the newest code.",
+      "wrong_machine": "This code belongs to a different machine than the one at that address.",
+      "cannot_connect": "Could not reach BackUpHub at that address."
+    },
+    "abort": {
+      "already_configured": "This machine is already set up.",
+      "reauth_successful": "Reconnected.",
+      "wrong_machine": "That code belongs to a different machine."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "problem": {"name": "Backup problem"},
+      "server": {"name": "Backup server"},
+      "client": {"name": "{client} connection"}
+    },
+    "sensor": {
+      "storage_used": {"name": "Backup storage used"},
+      "storage_free": {"name": "Backup storage free"},
+      "plain_storage_used": {"name": "Plain backup disk used"},
+      "plain_storage_free": {"name": "Plain backup disk free"},
+      "job_success": {"name": "{job} last good backup"},
+      "job_status": {
+        "name": "{job} status",
+        "state": {"never": "Never run", "running": "Running", "ok": "OK", "warning": "Some files skipped", "failed": "Failed"}
+      }
+    }
+  }
+}

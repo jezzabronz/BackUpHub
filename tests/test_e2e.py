@@ -1,5 +1,5 @@
 """A real client and server, each in its own process, talking over TLS."""
-import io, os, sqlite3, subprocess, sys, tempfile, time, unittest, zipfile
+import base64, io, json, os, sqlite3, subprocess, sys, tempfile, time, unittest, zipfile
 import httpx
 
 PW = "correct horse battery"
@@ -9,7 +9,8 @@ class E2E(unittest.TestCase):
     def start(self, role, port, **env):
         data = f"{self.t}/{role}"
         p = subprocess.Popen([sys.executable, "-m", "app"], env={
-            **os.environ, "HUB_ROLE": role, "HUB_PORT": str(port), "HUB_DATA": data, **env})
+            **os.environ, "HUB_ROLE": role, "HUB_PORT": str(port), "HUB_DATA": data, "HUB_HEARTBEAT": "1", "HUB_CONTACT_GRACE": "4", **env})
+        self.procs = {**getattr(self, "procs", {}), role: p}
         self.addCleanup(p.wait)
         self.addCleanup(p.terminate)
         c = httpx.Client(base_url=f"https://127.0.0.1:{port}/api", verify=False, timeout=40)
@@ -96,7 +97,7 @@ class E2E(unittest.TestCase):
         jid = self.roundtrip("encrypted")
         for _ in range(50):
             client = self.ok(self.s.get("/server"))["clients"][0]
-            if client["last_status"]:
+            if '"ok"' in (client["last_status"] or ""):
                 break
             time.sleep(0.1)
         self.assertIn('"ok"', client["last_status"])
@@ -118,10 +119,9 @@ class E2E(unittest.TestCase):
         with httpx.Client(verify=False, timeout=20) as anon:
             for method, url in (("GET", "9443/api/server"), ("POST", "9443/api/server/invites"), ("GET", "9444/api/client"),
                                 ("GET", "9444/api/client/files"), ("GET", "9444/api/client/recovery-key"),
-                                ("POST", "9443/api/agent/report")):
-                kw = {"json": {"name": "x", "status": "ok", "job": "x"}} if method == "POST" else {}
+                                ("GET", "9443/api/monitor"), ("GET", "9444/api/monitor"), ("POST", "9444/api/monitor/code"), ("POST", "9443/api/agent/report")):
+                kw = {"json": {"name": "x", "jobs": []}} if method == "POST" else {}
                 self.assertEqual(anon.request(method, f"https://127.0.0.1:{url}", **kw).status_code, 401, url)
-            import base64, json
             secret = json.loads(base64.urlsafe_b64decode(code))["s"]
             r = anon.post("https://127.0.0.1:9443/api/agent/pair", json={"secret": secret})
             self.assertEqual(r.status_code, 403)
@@ -177,3 +177,62 @@ class E2E(unittest.TestCase):
             db.execute("UPDATE jobs SET schedule_set=0")
         time.sleep(12)
         self.assertEqual([r["status"] for r in self.ok(self.c.get("/client"))["runs"]], ["ok"])
+
+    def monitor(self, c):
+        code = json.loads(base64.urlsafe_b64decode(self.ok(c.post("/monitor/code"))["code"]))
+        return lambda: self.ok(httpx.get(str(c.base_url) + "monitor", verify=False, headers={"Authorization": "Bearer " + code["t"]}))
+
+    def until(self, get, check):
+        for _ in range(100):
+            d = get()
+            if check(d):
+                return d
+            time.sleep(0.2)
+        self.fail(d)
+
+    def test_monitoring(self):
+        self.pair()
+        client, server = self.monitor(self.c), self.monitor(self.s)
+        self.roundtrip("encrypted")
+        d = self.until(client, lambda d: d["storage"])
+        self.assertTrue(d["healthy"], d)
+        self.assertTrue(d["jobs"][0]["last_success"])
+        self.assertTrue(self.until(server, lambda d: d["clients"][0]["jobs"])["healthy"])
+        # A failed job shows up on both sides.
+        jid = self.ok(self.c.post("/client/jobs", json={"name": "bad", "kind": "encrypted", "paths": ["/nope"]}))["id"]
+        self.run_job(jid)
+        self.assertIn("bad failed", client()["problems"][0])
+        self.until(server, lambda d: any("bad on home failed" in p for p in d["problems"]))
+        # A scheduled job with no good backup since it was due is overdue.
+        with sqlite3.connect(f"{self.cd}/client.db", timeout=10) as db:
+            db.execute("UPDATE runs SET status='ok', finished=1 WHERE job=?", (jid,))
+            db.execute("UPDATE jobs SET schedule_set=0, schedule=? WHERE id=?", ('{"freq":"hourly","every":1}', jid))
+            db.execute("UPDATE runs SET started=? WHERE job=?", (time.time() + 60, jid))
+        self.assertIn("bad is overdue", client()["problems"][0])
+        # Storage alarm, set on the server and passed on to the client.
+        self.ok(self.s.put("/monitor/settings", json={"storage_warn": 10}))
+        self.until(server, lambda d: any("% full" in p for p in d["problems"]))
+        self.until(client, lambda d: any("server storage is" in p for p in d["problems"]))
+        self.procs["server"].kill()
+        self.until(client, lambda d: any("Cannot reach" in p for p in d["problems"]))
+
+    def test_server_notices_missing_client(self):
+        self.pair()
+        server = self.monitor(self.s)
+        self.assertTrue(server()["healthy"])
+        self.procs["client"].kill()
+        self.until(server, lambda d: d["problems"] == ["home has stopped checking in"])
+
+    def test_storage_service_restarts(self):
+        self.pair()
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{pid}/cmdline") as f:
+                    if f.read().startswith("rest-server"):
+                        os.kill(int(pid), 9)
+            except OSError:
+                pass
+        running = lambda: self.ok(self.s.get("/server"))
+        self.until(running, lambda d: not d["store_running"])
+        self.until(running, lambda d: d["store_running"])
+        self.roundtrip("encrypted")

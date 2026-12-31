@@ -12,7 +12,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import certs
+from . import certs, monitor
 from .browser import Browser, guarded
 from .core import DB, digest
 from .encrypted import Restic
@@ -40,10 +40,21 @@ class Pair(BaseModel):
     secret: str = Field(max_length=100)
 
 
-class Report(BaseModel):
+class JobStatus(BaseModel):
+    id: int
+    name: str = Field(max_length=100)
+    kind: str = Field(max_length=20)
     status: str = Field(max_length=20)
-    job: str = Field(max_length=100)
+    failing: bool
+    overdue: bool
     message: str = Field(default="", max_length=500)
+    last_run: float | None = None
+    last_success: float | None = None
+    next: float | None = None
+
+
+class Report(BaseModel):
+    jobs: list[JobStatus] = Field(max_length=200)
 
 
 class Store:
@@ -52,7 +63,7 @@ class Store:
     def __init__(self, db, data, storage, port):
         self.db, self.data, self.storage, self.port = db, data, storage, port
         self.cert, self.key, self.users = (os.path.join(data, n) for n in ("store.crt", "store.key", "htpasswd"))
-        self.proc, self.lock = None, threading.RLock()
+        self.proc, self.lock, self.closing = None, threading.RLock(), threading.Event()
 
     def restart(self):
         with self.lock:
@@ -75,6 +86,18 @@ class Store:
                 self.proc.wait()
                 self.proc = None
 
+    def watch(self):
+        """Bring the storage service back if it ever dies."""
+        while not self.closing.wait(5):
+            with self.lock:
+                if self.db.get("address") and not self.running() and not self.closing.is_set():
+                    print("The storage service stopped. Starting it again.", flush=True)
+                    self.restart()
+
+    def close(self):
+        self.closing.set()
+        self.stop()
+
     def running(self):
         return bool(self.proc and self.proc.poll() is None)
 
@@ -85,6 +108,7 @@ def build(data, require, port, web_cert):
     db = DB(os.path.join(data, "server.db"), SCHEMA)
     store = Store(db, data, storage, store_port)
     store.restart()
+    threading.Thread(target=store.watch, daemon=True).start()
     ui, public = APIRouter(prefix="/api", dependencies=[Depends(require)]), APIRouter(prefix="/api/agent")
 
     browser, unlocked = Browser(), {}
@@ -151,9 +175,7 @@ def build(data, require, port, web_cert):
         secret = secrets.token_urlsafe(24)
         db.q("DELETE FROM invites WHERE expires<?", time.time())
         db.q("INSERT INTO invites VALUES(?,?,?,?)", digest(secret), name, time.time() + 3600, cid)
-        with open(web_cert) as f:
-            der = base64.b64decode(re.sub(r"-----[^-]+-----|\s", "", f.read()))
-        code = json.dumps({"h": db.get("address"), "p": port, "f": hashlib.sha256(der).hexdigest(), "s": secret,
+        code = json.dumps({"h": db.get("address"), "p": port, "f": monitor.fingerprint(web_cert), "s": secret,
                            "r": bool(cid)})
         return {"code": base64.urlsafe_b64encode(code.encode()).decode(), "expires_in": 3600}
 
@@ -192,9 +214,28 @@ def build(data, require, port, web_cert):
     def report(body: Report, request: Request):
         token = request.headers.get("authorization", "").removeprefix("Bearer ")
         rows = db.q("UPDATE clients SET last_seen=?, last_status=? WHERE token=? AND revoked=0 RETURNING id",
-                    time.time(), json.dumps(body.model_dump()), digest(token))
+                    time.time(), json.dumps(body.model_dump()["jobs"]), digest(token))
         if not rows:
             raise HTTPException(401, "Unknown client")
-        return {"ok": True}
+        return {"storage": monitor.disk(storage, db.get("storage_warn")), "store_running": store.running()}
 
-    return [ui, public], store.stop
+    started = time.time()
+
+    def status():
+        d = monitor.disk(storage, db.get("storage_warn"))
+        problems = monitor.low_disk("Backup storage", d)
+        if db.get("address") and not store.running():
+            problems.append("The storage service is not running")
+        clients = []
+        for c in db.q("SELECT * FROM clients WHERE revoked=0 ORDER BY name"):
+            # After a restart, give clients time to check in before calling them missing.
+            seen = max(c["last_seen"] or c["created"], started)
+            connected = time.time() - seen <= monitor.CONTACT_GRACE
+            jobs = json.loads(c["last_status"] or "[]")
+            if not connected:
+                problems.append(f"{c['name']} has stopped checking in")
+            problems += monitor.job_problems(jobs, c["name"])
+            clients.append({"id": c["id"], "name": c["name"], "connected": connected, "last_seen": c["last_seen"], "jobs": jobs})
+        return {"problems": problems, "storage": d, "clients": clients}
+
+    return [ui, public, *monitor.routers(db, require, "server", port, web_cert, status)], store.close
