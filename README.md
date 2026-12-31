@@ -192,7 +192,7 @@ Everything is set in the web pages except these, which go in `~/backuphub/.env`:
 | Name | Machine | Meaning |
 |---|---|---|
 | `STORAGE_PATH` | Server | Folder for encrypted backups. Required |
-| `PLAIN_PATH` | Client | Folder for plain backups. The default is `./plain`. Use a different disk from the originals |
+| `PLAIN_PATH` | Client | Folder for plain backups. The default is `./plain`. Use a different disk from the originals, or both are lost together. It is never copied into a plain backup, and a backup that would not fit is refused |
 
 Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media`. To offer another place, add a line under `volumes` such as `- /path/to/disk:/targets/mydisk`.
 

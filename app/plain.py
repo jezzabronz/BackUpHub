@@ -19,6 +19,16 @@ class PlainError(Exception):
     pass
 
 
+def _room(path):
+    """(bytes free, bytes that must stay free so the machine keeps working)"""
+    fs = os.statvfs(path)
+    return fs.f_bavail * fs.f_frsize, min(20 << 30, fs.f_blocks * fs.f_frsize // 20)
+
+
+def _gib(n):
+    return f"{n / (1 << 30):.1f} GiB"
+
+
 class Progress:
     """Follows rsync's output. Unchanged files are counted too, so the bar shows how much has been gone through."""
 
@@ -69,8 +79,11 @@ class Plain:
             return []
         return sorted(n for n in os.listdir(self.root) if NAME.fullmatch(n))
 
-    def backup(self, paths, excludes=(), now=None, on_progress=None):
-        """Returns (snapshot name, warnings). A failed run never looks like a snapshot."""
+    def backup(self, paths, excludes=(), now=None, on_progress=lambda p: None, skip=()):
+        """Returns (snapshot name, warnings). A failed run never looks like a snapshot, and leaves nothing behind.
+
+        excludes are patterns. skip is exact folders.
+        """
         os.makedirs(self.root, mode=0o700, exist_ok=True)
         name = (now or datetime.datetime.now()).strftime(STAMP)
         final = os.path.join(self.root, name)
@@ -78,31 +91,51 @@ class Plain:
             raise PlainError(f"{name} already exists")
         partial = os.path.join(self.root, ".partial")
         old = self.snapshots()
-        leave_out = [f"--exclude={e}" for e in excludes]
+        if os.path.lexists(partial):  # left by a crash or power cut
+            shutil.rmtree(partial)
+        # rsync only treats a backslash as an escape when the pattern also has a wildcard in it.
+        exact = [re.sub(r"([\\*?\[])", r"\\\1", s) if re.search(r"[*?\[]", s) else s for s in skip]
+        leave_out = [f"--exclude={e}" for e in [*exact, *excludes]]
         args = ["rsync", "-aHAX", "--numeric-ids", "--relative", "--delete", "--delete-excluded", *leave_out]
         if old:
             args.append("--link-dest=" + os.path.abspath(os.path.join(self.root, old[-1])))
-        report = Progress(on_progress, *self._count(paths, leave_out)) if on_progress else None
-        if report:
-            args += ["-ii", "-8", "--info=progress1", "--outbuf=L", "--out-format=%i %l %n"]
-        with tempfile.TemporaryFile() as err:
-            with subprocess.Popen([*args, "--", *paths, partial + "/"], stderr=err,
-                                  stdout=subprocess.PIPE if report else subprocess.DEVNULL) as p:
-                if report:
-                    report.read(p.stdout)
-            err.seek(0)
-            errors = err.read().decode(errors="replace").strip()
-        # 23: some files unreadable. 24: files vanished during the copy.
-        if p.returncode not in (0, 23, 24):
-            raise PlainError(errors or f"rsync exited with {p.returncode}")
-        os.rename(partial, final)
+        files, size, new = self._count(args, paths)
+        free, keep = _room(self.root)
+        if new > free - keep:
+            raise PlainError(f"Not enough space on the plain backup disk. This backup needs {_gib(new)} and {_gib(free)} is free. "
+                             f"{_gib(keep)} is always left free.")
+
+        def watch(p):
+            if _room(self.root)[0] < keep // 2:
+                raise PlainError("Stopped because the plain backup disk was nearly full. The unfinished copy was removed.")
+            on_progress(p)
+
+        args += ["-ii", "-8", "--info=progress1", "--outbuf=L", "--out-format=%i %l %n"]
+        try:
+            with tempfile.TemporaryFile() as err:
+                with subprocess.Popen([*args, "--", *paths, partial + "/"], stderr=err, stdout=subprocess.PIPE) as p:
+                    try:
+                        Progress(watch, files, size).read(p.stdout)
+                    except BaseException:
+                        p.terminate()
+                        raise
+                err.seek(0)
+                errors = err.read().decode(errors="replace").strip()
+            # 23: some files unreadable. 24: files vanished during the copy.
+            if p.returncode not in (0, 23, 24):
+                raise PlainError(errors or f"rsync exited with {p.returncode}")
+            os.rename(partial, final)
+        except BaseException:
+            shutil.rmtree(partial, ignore_errors=True)
+            raise
         return name, errors.splitlines() if p.returncode else []
 
-    def _count(self, paths, leave_out):
-        """(files, bytes) to go through. A dry run, so it follows the same rules as the backup."""
-        p = subprocess.run(["rsync", "-aHn", "--relative", "--stats", *leave_out, "--", *paths, self.root + "/.count/"],
+    def _count(self, args, paths):
+        """(files, bytes to go through, bytes to copy). A dry run of the same command, so it follows the same rules."""
+        p = subprocess.run([*args, "--dry-run", "--stats", "--", *paths, self.root + "/.count/"],
                            capture_output=True, text=True, errors="replace")
-        found = [re.search(pattern, p.stdout) for pattern in (r"Number of files:.*?reg: ([\d,]+)", r"Total file size: ([\d,]+)")]
+        found = [re.search(pattern, p.stdout) for pattern in
+                 (r"Number of files:.*?reg: ([\d,]+)", r"Total file size: ([\d,]+)", r"Total transferred file size: ([\d,]+)")]
         return [int(m[1].replace(",", "")) if m else 0 for m in found]
 
     def path(self, snapshot, path="/"):

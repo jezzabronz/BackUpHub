@@ -42,13 +42,13 @@ class Restic:
         """restic retries for many minutes by itself, so find problems quickly first."""
         self._run("cat", "config", timeout=self.connect_timeout)
 
-    def backup(self, paths, excludes=(), on_progress=None, tag=None):
-        """Returns (summary, warnings). Unreadable files are warnings, never silent."""
+    def backup(self, paths, excludes=(), on_progress=None, tag=None, skip=()):
+        """Returns (summary, warnings). Unreadable files are warnings, never silent. skip is exact folders, not patterns."""
         self.check_connection()
         args = [*self.base, "backup"]
         if tag:
             args += ["--tag", tag.replace(",", " ")]
-        for e in excludes:
+        for e in [*(re.sub(r"([\\*?\[])", r"\\\1", s) for s in skip), *excludes]:
             args += ["--exclude", e]
         p = subprocess.Popen([*args, "--", *paths], env=self.env, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

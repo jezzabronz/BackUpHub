@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import socket
 import ssl
 import threading
@@ -15,7 +16,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import monitor
+from . import monitor, places
 from .browser import Browser
 from .core import DB
 from .encrypted import Restic, ResticError
@@ -76,6 +77,25 @@ def build(data, require, port, web_cert_path):
             raise HTTPException(409, "Pair with a server first")
         return Restic(f"rest:https://{s['id']}:{s['password']}@{s['host']}:{s['store_port']}/{s['id']}/",
                       db.get("key"), cert, os.path.join(data, "cache"))
+
+    def skipped(paths, kind):
+        """Our own folders inside these paths. Copying the plain backups into themselves would fill the disk."""
+        plain = places.seen_under(browser.root, plain_root)
+        if kind == "plain" and any(places.below(p, own) is not None for p in paths for own in plain):
+            raise HTTPException(400, "Plain backups cannot include the folder they are stored in")
+        own = plain + places.seen_under(browser.root, os.path.join(data, "cache"))
+        # An encrypted job may be pointed straight at the plain backups, to send them to the server.
+        return [o for o in own if not any(places.below(p, o) is not None for p in paths)]
+
+    def check(body):
+        skipped([inside(p) for p in body.paths], body.kind)
+
+    def same_disk(j):
+        """Plain backups on the same disk as the originals are lost with it."""
+        try:
+            return j["kind"] == "plain" and any(os.stat(inside(p)).st_dev == os.stat(plain_root).st_dev for p in j["paths"])
+        except OSError:
+            return False
 
     def job_row(jid):
         rows = db.q("SELECT * FROM jobs WHERE id=?", jid)
@@ -170,11 +190,12 @@ def build(data, require, port, web_cert_path):
             missing = [outside(p) for p in paths if not os.path.lexists(p)]
             if missing:
                 raise ResticError("Not found: " + ", ".join(missing))
+            skip = skipped(paths, j["kind"])
             if j["kind"] == "encrypted":
-                summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"])
+                summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"], skip=skip)
                 snapshot = summary["snapshot_id"]
             else:
-                snapshot, warnings = engine(j).backup(paths, j["excludes"], on_progress=on_progress)
+                snapshot, warnings = engine(j).backup(paths, j["excludes"], on_progress=on_progress, skip=skip)
             status, message = ("warning" if warnings else "ok"), "\n".join(warnings[:50])
         except Exception as e:
             status, message = "failed", getattr(e, "detail", None) or str(e) or type(e).__name__
@@ -199,7 +220,7 @@ def build(data, require, port, web_cert_path):
 
     def with_next(j):
         _, following = around(Schedule(**j["schedule"]), datetime.datetime.now())
-        return {**j, "next": following and following.timestamp()}
+        return {**j, "next": following and following.timestamp(), "same_disk": same_disk(j)}
 
     @ui.get("/client")
     def overview():
@@ -275,16 +296,39 @@ def build(data, require, port, web_cert_path):
 
     @ui.post("/client/jobs")
     def add_job(body: Job):
-        for p in body.paths:
-            inside(p)
-        return db.q("INSERT INTO jobs(name,kind,paths,excludes,schedule,schedule_set) VALUES(?,?,?,?,?,?) RETURNING id",
-                    body.name, body.kind, json.dumps(body.paths), json.dumps(body.excludes),
+        check(body)
+        # Never reuse the number of a deleted job, because its plain backups may still be in that folder.
+        used = [r["id"] for r in db.q("SELECT id FROM jobs")]
+        used += [int(n) for n in (os.listdir(plain_root) if os.path.isdir(plain_root) else []) if n.isdecimal()]
+        return db.q("INSERT INTO jobs(id,name,kind,paths,excludes,schedule,schedule_set) VALUES(?,?,?,?,?,?,?) RETURNING id",
+                    max(used, default=0) + 1, body.name, body.kind, json.dumps(body.paths), json.dumps(body.excludes),
                     body.schedule.model_dump_json(), time.time())[0]
 
-    @ui.put("/client/jobs/{jid}/schedule")
-    def set_schedule(jid: int, body: Schedule):
-        job_row(jid)
-        db.q("UPDATE jobs SET schedule=?, schedule_set=? WHERE id=?", body.model_dump_json(), time.time(), jid)
+    @ui.put("/client/jobs/{jid}")
+    def edit_job(jid: int, body: Job):
+        old = job_row(jid)
+        if body.kind != old["kind"]:
+            raise HTTPException(400, "The storage type cannot be changed. Add a new job instead")
+        check(body)
+        since = old["schedule_set"] if body.schedule.model_dump() == old["schedule"] else time.time()
+        db.q("UPDATE jobs SET name=?, paths=?, excludes=?, schedule=?, schedule_set=? WHERE id=?", body.name, json.dumps(body.paths),
+             json.dumps(body.excludes), body.schedule.model_dump_json(), since, jid)
+        return {"ok": True}
+
+    @ui.delete("/client/jobs/{jid}")
+    def delete_job(jid: int):
+        """Forgets the job. Its finished backups stay where they are."""
+        j = job_row(jid)
+        # Holding this means no backup can be running, or start while the job goes away.
+        if not busy.acquire(blocking=False):
+            raise HTTPException(409, "Wait for the running backup to finish first")
+        try:
+            db.q("DELETE FROM jobs WHERE id=?", jid)
+            db.q("DELETE FROM runs WHERE job=?", jid)
+            if j["kind"] == "plain" and not engine(j).snapshots():
+                shutil.rmtree(os.path.join(plain_root, str(jid)), ignore_errors=True)
+        finally:
+            busy.release()
         return {"ok": True}
 
     @ui.post("/client/jobs/{jid}/run")

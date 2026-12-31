@@ -1,4 +1,5 @@
 import datetime, os, tempfile, unittest
+from unittest import mock
 from app.plain import Plain, PlainError, Progress
 
 T = [datetime.datetime(2026, 1, d) for d in range(1, 10)]
@@ -53,6 +54,30 @@ class PlainTest(unittest.TestCase):
         self.assertEqual((seen[-1]["bytes_done"], seen[-1]["files_done"], seen[-1]["current"]), (150, 3, ["/c"]))
         self.assertFalse(os.path.exists(f"{self.t}/store/.count"))
         self.assertTrue(os.path.exists(self.p.path(b, f"{self.src}/big é.bin")))
+
+    def test_skip_is_exact(self):
+        for d in ("odd [1]*", "odd 1x", "sub/odd [1]*"):
+            os.makedirs(f"{self.src}/{d}", exist_ok=True)
+            self.write(f"{d}/f", "x")
+        b, _ = self.p.backup([self.src], skip=[f"{self.src}/odd [1]*"], now=T[1])
+        self.assertEqual([n["name"] for n in self.p.ls(b, self.src)], ["odd 1x", "sub", "same.txt"])
+        self.assertIn("odd [1]*", [n["name"] for n in self.p.ls(b, f"{self.src}/sub")])
+
+    def test_never_fills_the_disk(self):
+        store, G = f"{self.t}/store", 1 << 30
+        self.write("new.bin", "x" * 100)
+        with mock.patch("app.plain._room", return_value=(G, G)), self.assertRaisesRegex(PlainError, "Not enough space"):
+            self.p.backup([self.src], now=T[1])
+        self.assertEqual(os.listdir(store), [self.a])
+        with mock.patch("app.plain._room", side_effect=[(9 * G, G), (0, G)]), self.assertRaisesRegex(PlainError, "nearly full"):
+            self.p.backup([self.src], now=T[1])
+        self.assertEqual(os.listdir(store), [self.a])
+
+    def test_leftovers_are_replaced(self):
+        os.makedirs(f"{self.t}/store/.partial/junk")
+        b, _ = self.p.backup([self.src], now=T[1])
+        self.assertEqual(sorted(os.listdir(f"{self.t}/store")), [self.a, b])
+        self.assertNotIn("junk", os.listdir(f"{self.t}/store/{b}"))
 
     def test_exclude(self):
         b, _ = self.p.backup([self.src], ["sub"], now=T[1])

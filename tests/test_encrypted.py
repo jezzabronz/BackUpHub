@@ -63,6 +63,12 @@ class Encrypted(unittest.TestCase):
             self.assertEqual(f.read(), MARKER)
         self.assertFalse(os.path.exists(f"{self.t}/out{self.src}/big.bin"))
 
+    def test_skip_is_exact(self):
+        for d in ("odd [1]*", "odd 1x"):
+            os.makedirs(f"{self.t}/skip/{d}")
+        s, _ = self.r.backup([f"{self.t}/skip"], skip=[f"{self.t}/skip/odd [1]*"])
+        self.assertEqual([n["name"] for n in self.r.ls(s["snapshot_id"], f"{self.t}/skip")], ["odd 1x"])
+
     def test_disk_is_unreadable(self):
         seen = 0
         for d, _, files in os.walk(f"{self.t}/store"):

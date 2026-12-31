@@ -10,7 +10,7 @@ services:
       - "8443:8443"
     volumes:
       - ./data:/data
-      - ${PLAIN_PATH:-./plain}:/plain    # plain backups: best on a different disk from the originals
+      - ${PLAIN_PATH:-./plain}:/plain    # plain backups: use a different disk from the originals
       - /:/host:ro,rslave                # read-only view of this machine
       - /etc/localtime:/etc/localtime:ro # schedules use this machine's time
       # Places you can restore to

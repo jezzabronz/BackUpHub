@@ -127,6 +127,25 @@ class E2E(unittest.TestCase):
                 self.assertTrue(any(p["percent"] is not None and 0 < p["percent"] < 100 for p in seen), seen[-3:])
                 self.assertEqual(self.ok(self.c.get("/client"))["runs"][0]["status"], "ok")
 
+    def test_edit_and_delete_jobs(self):
+        job = {"name": "one", "kind": "plain", "paths": ["/docs"], "schedule": {"freq": "daily", "time": "02:00"}}
+        jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual(self.c.put(f"/client/jobs/{jid}", json={**job, "kind": "encrypted"}).status_code, 400)
+        self.assertEqual(self.c.put("/client/jobs/99", json=job).status_code, 404)
+        self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "name": "two", "excludes": ["*.txt"]}))
+        shown = self.ok(self.c.get("/client"))["jobs"][0]
+        self.assertEqual((shown["name"], shown["excludes"], shown["same_disk"]), ("two", ["*.txt"], True))
+        time.sleep(1.1)  # backups are named to the second
+        second = self.run_job(jid)["snapshot"]
+        self.assertEqual(self.ok(self.c.get(f"/client/sources/{jid}/{second}/files", params={"path": "/docs/sub"})), [])
+        self.ok(self.c.delete(f"/client/jobs/{jid}"))
+        d = self.ok(self.c.get("/client"))
+        self.assertEqual((d["jobs"], d["runs"], len(os.listdir(f"{self.t}/plain/{jid}"))), ([], [], 2))
+        new = self.ok(self.c.post("/client/jobs", json=job))["id"]
+        self.assertGreater(new, jid)
+        self.assertEqual(self.ok(self.c.get(f"/client/sources/{new}/snapshots")), [])
+
     def test_missing_folder_fails_loudly(self):
         jid = self.ok(self.c.post("/client/jobs", json={"name": "x", "kind": "plain", "paths": ["/nope"]}))["id"]
         r = self.run_job(jid)
@@ -185,9 +204,10 @@ class E2E(unittest.TestCase):
         self.assertEqual(len(self.ok(s2.get(f"/server/sources/{cid}/snapshots"))), 1)
 
     def test_schedule_runs_by_itself(self):
-        jid = self.ok(self.c.post("/client/jobs", json={"name": "s", "kind": "plain", "paths": ["/docs"]}))["id"]
-        self.assertEqual(self.c.put(f"/client/jobs/{jid}/schedule", json={"freq": "weekly"}).status_code, 422)
-        self.ok(self.c.put(f"/client/jobs/{jid}/schedule", json={"freq": "daily", "time": "02:00"}))
+        job = {"name": "s", "kind": "plain", "paths": ["/docs"]}
+        jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
+        self.assertEqual(self.c.put(f"/client/jobs/{jid}", json={**job, "schedule": {"freq": "weekly"}}).status_code, 422)
+        self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "schedule": {"freq": "daily", "time": "02:00"}}))
         time.sleep(6)
         d = self.ok(self.c.get("/client"))
         self.assertEqual(d["runs"], [])
