@@ -5,7 +5,7 @@
 Incremental backups between Linux machines, set up entirely from a web page on each one, with Home Assistant alerts when something goes wrong.
 
 - **Encrypted backups to another machine.** Files are encrypted before they leave. The backup server cannot read them, and a hacked client cannot delete old ones.
-- **Plain backups to a local disk.** Dated folders of ordinary files that you can open directly.
+- **Or readable backups, for your own server.** Dated folders of ordinary files on the server's disk that you can open without BackUpHub. Unchanged files take no extra space. You choose per job.
 - **Schedules**, set per job in the browser.
 - **Live progress**: a progress bar and the file being backed up right now.
 - **Browse and restore from either machine**, as normal files. If the client dies, the server's page has a full recovery guide.
@@ -83,6 +83,27 @@ The client container runs as root with read-only access to the whole filesystem,
 3. Choose **Browse and restore** and download a file.
 4. On the **server's** page, choose **Browse and restore** and enter the recovery key. This proves you could recover without the client.
 
+### Find an older version of a file
+
+Choose **Browse and restore**, then **Recently changed files**. It shows the folders and files that were replaced or deleted in the last 24 hours, 7 days or 30 days. Open a file's **Versions** to download or restore any version that was backed up, even if the file is gone now. **Versions** is also there when you browse by date.
+
+You get one version per backup, so a file saved twice between two backups keeps only the second. If a file took the place of a folder with the same name, look for the old folder with **Browse by date**.
+
+### Read a file without restoring it
+
+Choose **Open** beside a file, or beside one of its versions. It opens in a new tab if a browser can show it: PDFs, pictures, video, audio, web pages, text, logs, settings and code. Web pages from a backup are shown without their scripts or linked files. Video and sound play from the start, and you may not be able to skip ahead. Office documents have to be downloaded.
+
+### Encrypted or readable?
+
+| | Encrypted | Readable |
+|---|---|---|
+| On the server's disk | Unreadable without the recovery key | Normal files in `readable/MACHINE/JOB/DATE/` |
+| Best for | A server you do not fully control | Your own server |
+| Space | Only changed parts of files, compressed | Changed files are stored whole |
+| Browse on the server's page | With the recovery key | With just the server login |
+
+Both are encrypted on the way to the server. Encrypted is better for big files that change a little each time, such as VM disks. For readable backups, the server's disk needs a Linux filesystem such as ext4, Btrfs or ZFS. Before a readable backup starts, the server checks that it fits.
+
 Then add your bigger folders. The first backup copies everything, and later ones send only changes. A backup missed because the machine was off runs when it is back on.
 
 ## 4. Home Assistant and phone alerts
@@ -146,7 +167,6 @@ You need the [Home Assistant app](https://companion.home-assistant.io) on your p
 | Backup problem | On if anything above is wrong. Its `summary` attribute says what |
 | Backup server / *client* connection | Whether the other machine is connected |
 | Backup storage used / free | The server's backup disk |
-| Plain backup disk used / free | The local disk, if you have plain jobs |
 | *Job* status | Never run, running, OK, some files skipped, or failed |
 | *Job* last good backup | When it last worked |
 
@@ -166,7 +186,7 @@ Open the server's page and choose **Open the recovery guide**. In short:
 - **Everything, to a disk or share:** mount it on the server under `/mnt`, then use **Restore everything**.
 - **A new machine:** install the client on it, choose **Replace this machine** on the server, and pair it using that code and the recovery key.
 - **The server's system disk died:** install the server again with the same `STORAGE_PATH`. Existing backups are found automatically.
-- **Without BackUpHub:** the backups are ordinary restic repositories, and the recovery key is the password.
+- **Without BackUpHub:** readable backups are normal folders under `readable` in the storage folder. Encrypted ones are ordinary restic repositories, and the recovery key is the password.
 
 ```bash
 sudo restic -r /path/to/backup-disk/backuphub/CLIENT_ID snapshots
@@ -191,8 +211,7 @@ Everything is set in the web pages except these, which go in `~/backuphub/.env`:
 
 | Name | Machine | Meaning |
 |---|---|---|
-| `STORAGE_PATH` | Server | Folder for encrypted backups. Required |
-| `PLAIN_PATH` | Client | Folder for plain backups. The default is `./plain`. Use a different disk from the originals, or both are lost together. It is never copied into a plain backup, and a backup that would not fit is refused |
+| `STORAGE_PATH` | Server | Folder for backups. Required |
 
 Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media`. To offer another place, add a line under `volumes` such as `- /path/to/disk:/targets/mydisk`.
 

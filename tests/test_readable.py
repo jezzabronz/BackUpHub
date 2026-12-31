@@ -1,19 +1,23 @@
-import datetime, os, tempfile, unittest
+import datetime, os, shutil, tempfile, unittest
 from unittest import mock
-from app.plain import Plain, PlainError, Progress
+from app.readable import Progress, Readable, ReadableError
 
 T = [datetime.datetime(2026, 1, d) for d in range(1, 10)]
 
 
-class PlainTest(unittest.TestCase):
+def local(*paths, leave_out=""):
+    return ["--relative", *([f"--exclude={leave_out}"] if leave_out else []), "--", *paths]
+
+
+class ReadableTest(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.mkdtemp()
         self.src = f"{self.t}/src"
         os.makedirs(f"{self.src}/sub")
         self.write("same.txt", "same")
         self.write("sub/edit.txt", "one")
-        self.p = Plain(f"{self.t}/store")
-        self.a, warnings = self.p.backup([self.src], now=T[0])
+        self.p = Readable(f"{self.t}/store")
+        self.a, warnings = self.p.backup(local(self.src), now=T[0])
         self.assertEqual(warnings, [])
 
     def write(self, name, text):
@@ -26,14 +30,14 @@ class PlainTest(unittest.TestCase):
 
     def test_incremental_history(self):
         self.write("sub/edit.txt", "two!")
-        b, _ = self.p.backup([self.src], now=T[1])
+        b, _ = self.p.backup(local(self.src), now=T[1])
         self.assertEqual((self.read(self.a, "sub/edit.txt"), self.read(b, "sub/edit.txt")), ("one", "two!"))
         ino = [os.stat(self.p.path(s, f"{self.src}/same.txt")).st_ino for s in (self.a, b)]
         self.assertEqual(ino[0], ino[1])
         os.remove(f"{self.src}/same.txt")
-        c, _ = self.p.backup([self.src], now=T[2])
+        c, _ = self.p.backup(local(self.src), now=T[2])
         self.assertEqual([n["name"] for n in self.p.ls(c, self.src)], ["sub"])
-        self.p.delete(self.a)
+        shutil.rmtree(self.p.path(self.a))
         self.assertEqual(self.read(b, "same.txt"), "same")
 
     def test_progress(self):
@@ -42,7 +46,7 @@ class PlainTest(unittest.TestCase):
         os.link(f"{self.src}/same.txt", f"{self.src}/zz-hard.txt")
         self.write("skipme", "x" * 5000)
         seen = []
-        b, warnings = self.p.backup([self.src], ["skipme"], now=T[1], on_progress=seen.append)
+        b, warnings = self.p.backup(local(self.src, leave_out="skipme"), now=T[1], on_progress=seen.append)
         self.assertEqual(warnings, [])
         size = 300_000_000 + 4 + 4 + 3
         self.assertEqual({(p["bytes_total"], p["files_total"]) for p in seen}, {(size, 4)})
@@ -55,36 +59,28 @@ class PlainTest(unittest.TestCase):
         self.assertFalse(os.path.exists(f"{self.t}/store/.count"))
         self.assertTrue(os.path.exists(self.p.path(b, f"{self.src}/big é.bin")))
 
-    def test_skip_is_exact(self):
-        for d in ("odd [1]*", "odd 1x", "sub/odd [1]*"):
-            os.makedirs(f"{self.src}/{d}", exist_ok=True)
-            self.write(f"{d}/f", "x")
-        b, _ = self.p.backup([self.src], skip=[f"{self.src}/odd [1]*"], now=T[1])
-        self.assertEqual([n["name"] for n in self.p.ls(b, self.src)], ["odd 1x", "sub", "same.txt"])
-        self.assertIn("odd [1]*", [n["name"] for n in self.p.ls(b, f"{self.src}/sub")])
-
     def test_never_fills_the_disk(self):
         store, G = f"{self.t}/store", 1 << 30
         self.write("new.bin", "x" * 100)
-        with mock.patch("app.plain._room", return_value=(G, G)), self.assertRaisesRegex(PlainError, "Not enough space"):
-            self.p.backup([self.src], now=T[1])
+        with mock.patch("app.readable._room", return_value=(G, G)), self.assertRaisesRegex(ReadableError, "Not enough space"):
+            self.p.backup(local(self.src), now=T[1])
         self.assertEqual(os.listdir(store), [self.a])
-        with mock.patch("app.plain._room", side_effect=[(9 * G, G), (0, G)]), self.assertRaisesRegex(PlainError, "nearly full"):
-            self.p.backup([self.src], now=T[1])
+        with mock.patch("app.readable._room", side_effect=[(9 * G, G), (0, G)]), self.assertRaisesRegex(ReadableError, "nearly full"):
+            self.p.backup(local(self.src), now=T[1])
         self.assertEqual(os.listdir(store), [self.a])
 
     def test_leftovers_are_replaced(self):
         os.makedirs(f"{self.t}/store/.partial/junk")
-        b, _ = self.p.backup([self.src], now=T[1])
+        b, _ = self.p.backup(local(self.src), now=T[1])
         self.assertEqual(sorted(os.listdir(f"{self.t}/store")), [self.a, b])
         self.assertNotIn("junk", os.listdir(f"{self.t}/store/{b}"))
 
     def test_exclude(self):
-        b, _ = self.p.backup([self.src], ["sub"], now=T[1])
+        b, _ = self.p.backup(local(self.src, leave_out="sub"), now=T[1])
         self.assertEqual([n["name"] for n in self.p.ls(b, self.src)], ["same.txt"])
 
     def test_missing_source_is_reported(self):
-        _, warnings = self.p.backup([self.src, f"{self.t}/nope"], now=T[1])
+        _, warnings = self.p.backup(local(self.src, f"{self.t}/nope"), now=T[1])
         self.assertTrue(warnings)
 
     def test_restore_is_a_copy(self):
@@ -95,10 +91,10 @@ class PlainTest(unittest.TestCase):
 
     def test_cannot_escape(self):
         os.symlink("/etc", f"{self.src}/link")
-        b, _ = self.p.backup([self.src], now=T[1])
+        b, _ = self.p.backup(local(self.src), now=T[1])
         for snap, path in ((b, "../../x"), ("..", "/"), (b, f"{self.src}/link/passwd")):
-            with self.assertRaises(PlainError):
+            with self.assertRaises(ReadableError):
                 self.p.path(snap, path)
         for f in (self.p.ls, self.p.open_file):
-            with self.assertRaises(PlainError):
+            with self.assertRaises(ReadableError):
                 f(b, f"{self.src}/link")

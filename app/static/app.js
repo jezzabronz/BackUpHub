@@ -54,12 +54,12 @@ async function guidePage() {
     card("Recovery guide", button("Back", serverPage),
       para("Use this when the backed-up machine has died, or you need files and cannot reach it. Nothing here changes or deletes a backup."),
       el("h3", { textContent: "What you need" }),
-      el("ul", {}, el("li", { textContent: "The recovery key. The client showed it when it was paired. It is not stored on this server, and without it nobody can open the backups." }),
+      el("ul", {}, el("li", { textContent: "The recovery key. The client showed it when it was paired. It is not stored on this server, and without it nobody can open encrypted backups. Readable backups do not need it." }),
         el("li", { textContent: "This server, or its backup disks connected to another machine." })),
       para("Do this now, while everything works: on the client, choose Show recovery key and save it in a password manager and on paper. Then open the backups here once to prove the key works.")),
     card("Choose how to recover",
       el("h3", { textContent: "A. Get a few files" }),
-      el("ol", {}, step("Open the backups.", para("On the server page, choose Browse and restore beside the lost machine and enter its recovery key.")),
+      el("ol", {}, step("Open the backups.", para("On the server page, choose Browse and restore beside the lost machine and enter its recovery key. Readable backups have their own Browse button with the job's name, and need no key.")),
         step("Pick a backup date.", para("The newest is first. Choose an older one if files were damaged or deleted before the last backup.")),
         step("Download.", para("Files download as they are. Folders download as a ZIP, or as a TAR, which keeps Linux owners and permissions."))),
       el("h3", { textContent: "B. Restore to a disk or network share" }),
@@ -85,7 +85,8 @@ async function guidePage() {
       el("h3", { textContent: "This server's system disk died too" }),
       para("Connect the backup disks to any Linux machine, install BackUpHub there as a server and point it at the same storage folder. The old backups are listed as Found on disk. The recovery key opens them."),
       el("h3", { textContent: "Without BackUpHub at all" }),
-      para("The backups are standard restic repositories. Install restic and use the recovery key as the password. There is one folder per client inside the storage folder. Everything is under /host in the backup:"),
+      para("Readable backups are normal folders inside readable in the storage folder: one per machine, then one per job, then one per date. Copy out what you need."),
+      para("Encrypted backups are standard restic repositories. Install restic and use the recovery key as the password. There is one folder per client inside the storage folder. Everything is under /host in the backup:"),
       code("sudo restic -r /STORAGE_FOLDER/" + id + " snapshots\nsudo restic -r /STORAGE_FOLDER/" + id + " restore latest:/host --target /mnt/recovery"),
       para("latest is the newest backup of any job. If there are several jobs, use an ID from the snapshots list.")));
   scrollTo(0, 0);
@@ -103,7 +104,7 @@ function unlockPage(c) {
 }
 async function openClient(c) {
   const src = "/server/sources/" + c.id;
-  await browse(c.name, src, serverPage, true, button("Lock", async () => { await api("POST", src + "/lock"); await serverPage(); }));
+  await browse(c.name, src, serverPage, ["zip", "tar"], button("Lock", async () => { await api("POST", src + "/lock"); await serverPage(); }));
 }
 
 async function serverPage() {
@@ -118,9 +119,9 @@ async function serverPage() {
     return el("div", { className: "item" },
       el("div", {}, el("strong", { textContent: c.name }), soft(c.revoked ? "No longer connected. Its backups are still here." : "Last heard from: " + when(c.last_seen)),
         (st || []).map(j => el("div", { className: j.failing ? "failed" : j.overdue ? "warning" : j.status, textContent: j.name + ": " + j.status + (j.overdue ? ", overdue" : "") + (j.message ? ". " + j.message : "") }))),
-      el("div", { className: "row" }, button("Browse and restore", async () => {
+      el("div", { className: "row" }, c.encrypted && button("Browse and restore", async () => {
         try { await openClient(c); } catch (e) { if (e.status !== 423) throw e; unlockPage(c); }
-      }), button("Replace this machine", async () => showCode(await api("POST", "/server/clients/" + c.id + "/replace"),
+      }), c.readable.map(b => button("Browse " + b.name, () => browse(b.name + " from " + c.name, "/server/sources/" + c.id + "." + b.id, serverPage, ["tar"]))), button("Replace this machine", async () => showCode(await api("POST", "/server/clients/" + c.id + "/replace"),
         "Paste this into the new machine, with the recovery key for " + c.name + ". The old machine is cut off when the code is used. It works once and expires in an hour.")),
       !c.revoked && button("Revoke", async () => { if (confirm("Cut off " + c.name + "? Its existing backups stay on the disk.")) { await api("DELETE", "/server/clients/" + c.id); fill(await api("GET", "/server")); } })));
   }) : [soft("No clients yet. Create a pairing code to add one.")]));
@@ -190,14 +191,27 @@ async function browse(title, src, back, archives, extra) {
   clearInterval(timer);
   const list = el("div", { className: "files" }), here = soft("/"), result = el("div", { role: "status" }), ask = el("div");
   const pick = field("Backup from", {}, "select");
-  pick.input.append(...snaps.map(s => el("option", { value: s.id, textContent: when(s.time) + (s.name ? ", " + s.name : "") + " (" + s.paths.join(", ") + ")" + (s.status === "warning" ? ", some files skipped" : "") })));
+  pick.input.append(...snaps.map(s => el("option", { value: s.id, textContent: when(s.time) + (s.name ? ", " + s.name : "") + (s.paths.length ? " (" + s.paths.join(", ") + ")" : "") + (s.status === "warning" ? ", some files skipped" : "") })));
   const base = () => src + "/" + pick.input.value;
   const link = (n, text, archive) => el("a", { href: "/api" + base() + "/download?path=" + encodeURIComponent(n.path) + (archive ? "&archive=" + archive : ""), textContent: text });
-  function askRestore(path) {
-    const where = field("Location", {}, "select"), folder = field("New folder inside it (leave blank for a dated one)", { placeholder: "recovery/restored" }), snap = base();
+  const show = (snap, path) => el("a", { href: "/api" + snap + "/download?show=true&path=" + encodeURIComponent(path), target: "_blank", rel: "noopener", textContent: "Open" });
+  function askRestore(path, snap = base()) {
+    const where = field("Location", {}, "select"), folder = field("New folder inside it (leave blank for a dated one)", { placeholder: "recovery/restored" });
     where.input.append(...targets.map(t => el("option", { value: t.name, textContent: t.name + " (" + size(t.free) + " free)" })));
     ask.replaceChildren(el("h3", { textContent: path === "/" ? "Restore everything in this backup" : "Restore " + path }), ...where.node, ...folder.node,
       el("div", { className: "row" }, button("Start restore", async () => { await api("POST", snap + "/restore", { path, target: where.input.value, folder: folder.input.value.trim() }); ask.replaceChildren(); await poll(); }, "primary"), button("Cancel", () => ask.replaceChildren())));
+    ask.scrollIntoView({ block: "center" });
+  }
+  async function versions(path) {
+    ask.replaceChildren(el("h3", { textContent: "Versions of " + path }), soft("Looking through the backups..."));
+    ask.scrollIntoView({ block: "center" });
+    const found = await api("GET", src + "/versions?path=" + encodeURIComponent(path));
+    ask.replaceChildren(el("h3", { textContent: "Versions of " + path }), ...(found.length ? found.map((v, i) => el("div", { className: "item version" },
+      el("div", {}, el("strong", { textContent: "Modified " + when(v.mtime) + (i ? "" : " (newest kept)") }),
+        soft(size(v.size) + ". In " + (v.backups === 1 ? "the backup from " + when(v.last) : v.backups + " backups, " + when(v.first) + " to " + when(v.last)))),
+      el("div", { className: "row" }, v.view && show(src + "/" + v.snapshot, path), el("a", { href: "/api" + src + "/" + v.snapshot + "/download?path=" + encodeURIComponent(path), textContent: "Download" }),
+        button("Restore this version", () => askRestore(path, src + "/" + v.snapshot))))) : [soft("No backup holds this file.")]),
+      el("div", { className: "row" }, button("Close", () => ask.replaceChildren())));
     ask.scrollIntoView({ block: "center" });
   }
   async function poll() {
@@ -212,21 +226,58 @@ async function browse(title, src, back, archives, extra) {
     const up = path !== "/" && el("div", { className: "item" }, button("Up one level", () => open(path.replace(/\/[^/]+$/, "") || "/"), "link"));
     list.replaceChildren(...[up, ...items.map(n => el("div", { className: "item" },
       el("div", {}, n.type === "dir" ? button(n.name + "/", () => open(n.path), "link") : el("div", { textContent: n.name }), n.type === "file" && soft(size(n.size))),
-      el("div", { className: "row" }, n.type === "file" && link(n, "Download"), n.type === "dir" && archives && [link(n, "ZIP", "zip"), link(n, "TAR", "tar")], button("Restore", () => askRestore(n.path)))))].filter(Boolean));
+      el("div", { className: "row" }, n.type === "file" && [n.view && show(base(), n.path), link(n, "Download"), button("Versions", () => versions(n.path))], n.type === "dir" && archives.map(a => link(n, a.toUpperCase(), a)), button("Restore", () => askRestore(n.path)))))].filter(Boolean));
   }
   pick.input.onchange = () => { ask.replaceChildren(); open("/").catch(e => say(e.message)); };
+  // Recently changed files, folder by folder.
+  const days = field("Changed in the last", {}, "select"), search = field("Find by name", { type: "search", placeholder: "report.txt" });
+  const fresh = el("input", { type: "checkbox" }), changedHere = soft("/"), changed = el("div", { className: "files" }), note = soft("");
+  days.input.append(...[[1, "24 hours"], [7, "7 days"], [30, "30 days"]].map(([v, t]) => el("option", { value: v, textContent: t })));
+  let folder = "/", asked = 0;
+  async function openChanges(path) {
+    const mine = ++asked;
+    folder = path;
+    note.textContent = "Comparing backups. The first look can take a few minutes.";
+    let d;
+    try { d = await api("GET", src + "/changes?days=" + days.input.value + "&new=" + fresh.checked + "&path=" + encodeURIComponent(path) + "&search=" + encodeURIComponent(search.input.value.trim())); }
+    catch (e) { if (mine === asked) note.textContent = ""; throw e; }
+    if (mine !== asked) return;
+    changedHere.textContent = path;
+    const up = path !== "/" && el("div", { className: "item" }, button("Up one level", () => openChanges(path.replace(/\/[^/]+$/, "") || "/"), "link"));
+    const count = n => n + (n === 1 ? " changed file" : " changed files");
+    changed.replaceChildren(...[up, ...d.folders.map(f => el("div", { className: "item" },
+      el("div", {}, button(f.name + "/", () => { search.input.value = ""; return openChanges(f.path); }, "link"), soft(count(f.count) + ", latest " + when(f.time))))),
+      ...d.files.map(f => el("div", { className: "item" },
+        el("div", {}, el("div", { textContent: f.name }), el("div", { className: "soft" }, el("span", { className: "tag " + f.what, textContent: { replaced: "Replaced", deleted: "Deleted", new: "New" }[f.what] }), " in the backup from " + when(f.time) + (f.times > 1 ? ". Changed " + f.times + " times" : ""))),
+        el("div", { className: "row" }, button("Versions", () => versions(f.path)))))].filter(Boolean));
+    note.textContent = !d.compared ? "There are not two backups to compare in this time." : (d.folders.length || d.files.length ? "Compared " + (d.compared + 1) + " backups." : "No matching changes in this time.") + (d.more ? " " + d.more + " more files are not shown. Search by name to find them." : "");
+  }
+  const again = () => openChanges(folder).catch(e => say(e.message));
+  days.input.onchange = fresh.onchange = search.input.onchange = again;
+  const byDate = el("div", {}, ...pick.node, here, list, el("div", { className: "row" }, button("Restore everything", () => askRestore("/"))));
+  const byChange = el("div", { hidden: true }, ...days.node, ...search.node, el("label", { className: "check" }, fresh, "Also show new files"), note, changedHere, changed);
+  const tabs = [["Browse by date", byDate], ["Recently changed files", byChange]].map(([text, view]) => button(text, async () => {
+    byDate.hidden = view !== byDate; byChange.hidden = view !== byChange;
+    tabs.forEach(t => t.setAttribute("aria-pressed", t.textContent === text));
+    ask.replaceChildren();
+    if (view === byChange && !asked) await openChanges("/");
+  }));
+  tabs.forEach((t, i) => t.setAttribute("aria-pressed", !i));
   main.replaceChildren(card("Restore from " + title, el("div", { className: "row" }, button("Back", back), extra),
-    ...(snaps.length ? [pick.node, here, list, el("div", { className: "row" }, button("Restore everything", () => askRestore("/"))), ask, result].flat() : [soft("There are no backups here yet.")])));
+    ...(snaps.length ? [el("div", { className: "row" }, tabs), byDate, byChange, ask, result].flat() : [soft("There are no backups here yet.")])));
   if (snaps.length) { await open("/"); await poll(); timer = setInterval(() => poll().catch(e => say(e.message)), 2000); }
 }
 
 function jobForm(j, clock) {
   const chosen = new Set(j.paths), name = field("Name", { placeholder: "Photos", value: j.name }), kind = field("Storage", {}, "select");
   const ex = field("Leave out (one pattern per line)", { rows: 3, placeholder: "cache", value: j.excludes.join("\n") }, "textarea"), sched = scheduleEditor(j.schedule, clock);
-  kind.input.append(el("option", { value: "encrypted", textContent: "Encrypted, on the server" }), el("option", { value: "plain", textContent: "Plain files, on this machine" }));
+  kind.input.append(el("option", { value: "encrypted", textContent: "Encrypted, on the server" }), el("option", { value: "readable", textContent: "Readable, on the server" }));
   kind.input.value = j.kind;
   kind.input.disabled = !!j.id;
-  return { node: [...name.node, ...kind.node, el("label", { textContent: "Files and folders" }), ...hostPicker(chosen), ...ex.node, ...sched.node, soft("If this machine is off at the set time, the backup starts when it is back on.")],
+  const about = soft(""), explain = () => about.textContent = kind.input.value === "encrypted" ? "Nobody can read these files on the server's disk without your recovery key. Best for a server you do not fully control."
+    : "Kept as normal dated folders. Anyone who can use the server or its disks can open them. Best for your own server.";
+  kind.input.onchange = explain; explain();
+  return { node: [...name.node, ...kind.node, about, el("label", { textContent: "Files and folders" }), ...hostPicker(chosen), ...ex.node, ...sched.node, soft("If this machine is off at the set time, the backup starts when it is back on.")],
     value() {
       if (!chosen.size) throw new Error("Add at least one file or folder");
       return { name: name.input.value.trim(), kind: kind.input.value, paths: [...chosen], excludes: ex.input.value.split("\n").map(x => x.trim()).filter(Boolean), schedule: sched.value() };
@@ -238,7 +289,7 @@ function editPage(j, clock) {
   main.replaceChildren(card("Edit " + j.name, ...form.node, el("div", { className: "row" },
     button("Save changes", async () => { await api("PUT", "/client/jobs/" + j.id, form.value()); await clientPage(); }, "primary"), button("Back", clientPage),
     button("Delete job", async () => {
-      if (!confirm("Delete the job " + j.name + "? It will not run again. Backups it already made are kept" + (j.kind === "plain" ? " in folder " + j.id + " of the plain backup folder." : " on the server, under Browse all backups."))) return;
+      if (!confirm("Delete the job " + j.name + "? It will not run again. Backups it already made are kept on the server, under Browse all backups.")) return;
       await api("DELETE", "/client/jobs/" + j.id);
       await clientPage();
     }))));
@@ -269,6 +320,14 @@ function liveCard() {
   } };
 }
 
+async function allBackups() {
+  const kept = await api("GET", "/client/readable");
+  clearInterval(timer);
+  main.replaceChildren(card("All backups on the server", el("div", { className: "item" }, el("div", {}, el("strong", { textContent: "Encrypted backups" }), soft("From every encrypted job")), button("Browse encrypted", () => browse("the server", "/client/sources/remote", allBackups, ["zip", "tar"]))),
+    kept.map(b => el("div", { className: "item" }, el("div", {}, el("strong", { textContent: b.name }), soft("Readable")), button("Browse " + b.name, () => browse(b.name, "/client/sources/readable." + b.id, allBackups, ["tar"])))),
+    el("div", { className: "row" }, button("Back", clientPage))));
+}
+
 async function clientPage() {
   clearInterval(timer);
   const s = await api("GET", "/client"), keyOut = el("div"), jobs = el("div"), runs = el("div");
@@ -287,10 +346,9 @@ async function clientPage() {
     const last = {}; d.runs.forEach(r => last[r.job] ??= r);
     jobs.replaceChildren(...(d.jobs.length ? d.jobs.map(j => {
       const r = last[j.id];
-      return el("div", { className: "item" }, el("div", {}, el("strong", { textContent: j.name }), soft((j.kind === "plain" ? "Plain, on this machine: " : "Encrypted, on the server: ") + j.paths.join(", ")), soft(describe(j.schedule) + (j.next ? ". Next: " + when(j.next) : "")),
-        j.same_disk && el("div", { className: "warning", textContent: "These copies are on the same disk as the originals, so they are lost if that disk fails." }),
+      return el("div", { className: "item" }, el("div", {}, el("strong", { textContent: j.name }), soft((j.kind === "readable" ? "Readable, on the server: " : j.kind === "encrypted" ? "Encrypted, on the server: " : "No longer supported: ") + j.paths.join(", ")), soft(describe(j.schedule) + (j.next ? ". Next: " + when(j.next) : "")),
         r ? el("div", { className: r.status, textContent: r.status === "running" ? "Running" : "Last run " + r.status + ", " + when(r.finished) }) : soft("Never run")),
-        el("div", { className: "row" }, button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Edit", () => editPage(j, d.clock)), button("Browse and restore", () => browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "encrypted"))));
+        el("div", { className: "row" }, button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Edit", () => editPage(j, d.clock)), button("Browse and restore", () => browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "encrypted" ? ["zip", "tar"] : ["tar"]))));
     }) : [soft("No backup jobs yet. Add one below.")]));
     runs.replaceChildren(...(d.runs.length ? d.runs.slice(0, 15).map(r => el("div", { className: "item" }, el("div", {}, names[r.job] || "Job " + r.job, soft(when(r.started)), r.message && soft(r.message)), el("span", { className: r.status, textContent: r.status }))) : [soft("Nothing has run yet.")]));
   };
@@ -299,7 +357,7 @@ async function clientPage() {
   const pairCode = field("Pairing code from the server", { rows: 3 }, "textarea");
   const recovery = field("Recovery key (only when replacing a lost machine)", { type: "password", autocomplete: "off" }), form = jobForm({ name: "", kind: "encrypted", paths: [], excludes: [], schedule: OFF }, s.clock);
   const pairing = s.server
-    ? card("Server", el("div", { className: "ok", textContent: "Paired with " + s.server.host }), el("div", { className: "row" }, button("Browse all backups", () => browse("the server", "/client/sources/remote", clientPage, true)), button("Show recovery key", async () => showKey((await api("GET", "/client/recovery-key")).recovery_key))), keyOut)
+    ? card("Server", el("div", { className: "ok", textContent: "Paired with " + s.server.host }), el("div", { className: "row" }, button("Browse all backups", allBackups), button("Show recovery key", async () => showKey((await api("GET", "/client/recovery-key")).recovery_key))), keyOut)
     : card("Pair with a server", pairCode.node, recovery.node, el("div", { className: "row" }, button("Pair", async () => { const r = await api("POST", "/client/pair", { code: pairCode.input.value, recovery_key: recovery.input.value }); await clientPage(); main.prepend(card("Recovery key", soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: r.recovery_key }))); }, "primary")));
   main.replaceChildren(live.node, card("Backup jobs", trouble, jobs), pairing,
     card("Add a job", ...form.node, el("div", { className: "row" }, button("Save job", async () => { await api("POST", "/client/jobs", form.value()); await clientPage(); }, "primary"))), card("History", runs), await monitorCard());

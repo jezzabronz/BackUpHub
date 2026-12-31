@@ -1,16 +1,19 @@
 """Browse, download and restore. Used by both roles, over either kind of storage."""
+import itertools
 import os
 import secrets
+import subprocess
 import threading
 import time
 from urllib.parse import quote
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from . import history, view
 from .encrypted import ResticError
-from .plain import PlainError
+from .readable import ReadableError
 
 
 class RestoreRequest(BaseModel):
@@ -22,8 +25,28 @@ class RestoreRequest(BaseModel):
 def guarded(fn, *args):
     try:
         return fn(*args)
-    except (ResticError, PlainError) as e:
+    except (ResticError, ReadableError) as e:
         raise HTTPException(400, str(e)) from None
+
+
+def chunks(source):
+    """The contents of a file, a program's output, or something that already comes in chunks."""
+    if isinstance(source, subprocess.Popen):
+        try:
+            while chunk := source.stdout.read(1 << 20):
+                yield chunk
+            if source.wait():
+                raise ResticError("Download failed part-way")
+        finally:
+            source.kill()
+            source.stdout.close()
+            source.wait()
+    elif hasattr(source, "read"):
+        with source:
+            while chunk := source.read(1 << 20):
+                yield chunk
+    else:
+        yield from source
 
 
 class Browser:
@@ -31,6 +54,7 @@ class Browser:
         self.root = os.environ.get("HUB_HOST_ROOT", "/host").rstrip("/")
         self.targets_root = os.environ.get("HUB_TARGETS", "/targets")
         self.restores, self.lock = [], threading.Lock()
+        self.differ = history.Differ()
 
     def inside(self, path):
         """Turn a path as seen on the backed-up machine into the stored path."""
@@ -41,6 +65,11 @@ class Browser:
 
     def outside(self, path):
         return path[len(self.root):] or "/"
+
+    def stored(self, e, path):
+        """The path as this storage engine knows it."""
+        full = self.inside(path)
+        return full if e.prefixed else self.outside(full)
 
     def targets(self):
         out = []
@@ -80,19 +109,37 @@ class Browser:
         def snapshots(src: str):
             return guarded(snapshots_for, src)
 
+        @r.get(prefix + "/changes")
+        def changes(src: str, path: str = "/", days: float = Query(1, gt=0, le=366), new: bool = False, search: str = Query("", max_length=200)):
+            """Files that were replaced or deleted recently, one folder at a time."""
+            self.inside(path)
+            e = engine_for(src)
+            found, compared = guarded(self.differ.changes, e, src, guarded(snapshots_for, src), time.time() - days * 86400,
+                                      self.outside if e.prefixed else str)
+            return {**history.folder(found, path, new, search.strip()), "compared": compared}
+
+        @r.get(prefix + "/versions")
+        def versions(src: str, path: str):
+            e = engine_for(src)
+            return [{**v, "view": view.kind(os.path.basename(path))}
+                    for v in history.distinct(guarded(snapshots_for, src), guarded(e.versions, self.stored(e, path)))]
+
         @r.get(prefix + "/{snap}/files")
         def files(src: str, snap: str, path: str = "/"):
-            return [{**n, "path": self.outside(n["path"])} for n in guarded(engine_for(src).ls, snap, self.inside(path))]
+            e = engine_for(src)
+            return [{**n, "path": self.outside(n["path"]) if e.prefixed else n["path"],
+                     "view": n["type"] == "file" and view.kind(n["name"])} for n in guarded(e.ls, snap, self.stored(e, path))]
 
         @r.get(prefix + "/{snap}/download")
-        def download(src: str, snap: str, path: str, archive: str = ""):
-            e, full, headers = engine_for(src), self.inside(path), {"X-Content-Type-Options": "nosniff"}
+        def download(src: str, snap: str, path: str, archive: str = "", show: bool = False):
+            e, headers = engine_for(src), {"X-Content-Type-Options": "nosniff"}
+            full = self.stored(e, path)
             name = os.path.basename(full) if path.strip("/") else "backup"
             if archive:
-                if archive not in ("zip", "tar") or not e.archives:
+                if archive not in e.archives:
                     raise HTTPException(400, "That download type is not available")
                 guarded(e.ls, snap, full)
-                source, name = guarded(e.open_archive, snap, full, archive, self.root), f"{name}.{archive}"
+                source, name = guarded(e.open_archive, snap, full, archive, self.root if e.prefixed else ""), f"{name}.{archive}"
             else:
                 found = [n for n in guarded(e.ls, snap, os.path.dirname(full))
                          if n["path"] == full and n["type"] == "file"]
@@ -101,28 +148,24 @@ class Browser:
                 source = guarded(e.open_file, snap, full)
                 # Makes a cut-off download show as failed, not as a short file.
                 headers["Content-Length"] = str(found[0]["size"] or 0)
+            if show and not archive:
+                if not view.kind(name):
+                    raise HTTPException(415, "A browser cannot show this kind of file. Download it instead")
+                parts, (media_type, extra) = chunks(source), view.headers(name)
+                first = next(parts, b"")
+                if view.kind(name) == "text" and not view.looks_like_text(first[:65536]):
+                    parts.close()
+                    raise HTTPException(415, "This file is not text, so a browser cannot show it. Download it instead")
+                headers["Content-Disposition"] = "inline; filename*=UTF-8''" + quote(name, safe="")
+                return StreamingResponse(itertools.chain([first], parts), media_type=media_type, headers={**headers, **extra})
             headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(name, safe="")
 
-            def stream():
-                if not e.archives:
-                    with source:
-                        while chunk := source.read(1 << 20):
-                            yield chunk
-                    return
-                try:
-                    while chunk := source.stdout.read(1 << 20):
-                        yield chunk
-                    if source.wait():
-                        raise ResticError("Download failed part-way")
-                finally:
-                    source.kill()
-                    source.stdout.close()
-                    source.wait()
-            return StreamingResponse(stream(), media_type="application/octet-stream", headers=headers)
+            return StreamingResponse(chunks(source), media_type="application/octet-stream", headers=headers)
 
         @r.post(prefix + "/{snap}/restore")
         def restore(src: str, snap: str, body: RestoreRequest):
-            e, full = engine_for(src), self.inside(body.path)
+            e = engine_for(src)
+            full = self.stored(e, body.path)
             with self.lock:
                 if any(x["status"] == "running" for x in self.restores):
                     raise HTTPException(409, "A restore is already running")
@@ -133,7 +176,7 @@ class Browser:
 
             def work():
                 try:
-                    e.restore(snap, full, dest, self.root)
+                    e.restore(snap, full, dest, self.root if e.prefixed else "")
                     entry["status"] = "ok"
                 except Exception as x:
                     entry["message"], entry["status"] = str(x) or type(x).__name__, "failed"

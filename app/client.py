@@ -4,28 +4,29 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import secrets
-import shutil
 import socket
 import ssl
 import threading
 import time
+import urllib.parse
 from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import monitor, places
-from .browser import Browser
+from . import monitor, places, tunnel
+from .browser import Browser, guarded
 from .core import DB
 from .encrypted import Restic, ResticError
-from .plain import Plain
+from .remote import RemoteReadable
 from .schedule import Schedule, around
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, paths TEXT, excludes TEXT,
-  schedule TEXT, schedule_set REAL);
+  schedule TEXT, schedule_set REAL, uid TEXT);
 CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, job INTEGER, started REAL, finished REAL,
   status TEXT, snapshot TEXT, message TEXT);
 """
@@ -38,7 +39,7 @@ class PairCode(BaseModel):
 
 class Job(BaseModel):
     name: str = Field(min_length=1, max_length=60)
-    kind: Literal["encrypted", "plain"]
+    kind: Literal["encrypted", "readable"]
     paths: list[str] = Field(min_length=1)
     excludes: list[str] = []
     schedule: Schedule = Schedule()
@@ -63,8 +64,10 @@ def fetch_cert(host, port, fingerprint):
 def build(data, require, port, web_cert_path):
     browser = Browser()
     inside, outside = browser.inside, browser.outside
-    plain_root = os.environ.get("HUB_PLAIN", "/plain")
     db = DB(os.path.join(data, "client.db"), SCHEMA)
+    if not any(c["name"] == "uid" for c in db.q("PRAGMA table_info(jobs)")):
+        db.q("ALTER TABLE jobs ADD COLUMN uid TEXT")
+    db.q("UPDATE jobs SET uid=lower(hex(randomblob(4))) WHERE uid IS NULL")
     db.q("UPDATE runs SET status='failed', finished=?, message='Interrupted by a restart' WHERE status='running'",
          time.time())
     cert = os.path.join(data, "remote.crt")
@@ -78,24 +81,21 @@ def build(data, require, port, web_cert_path):
         return Restic(f"rest:https://{s['id']}:{s['password']}@{s['host']}:{s['store_port']}/{s['id']}/",
                       db.get("key"), cert, os.path.join(data, "cache"))
 
-    def skipped(paths, kind):
-        """Our own folders inside these paths. Copying the plain backups into themselves would fill the disk."""
-        plain = places.seen_under(browser.root, plain_root)
-        if kind == "plain" and any(places.below(p, own) is not None for p in paths for own in plain):
-            raise HTTPException(400, "Plain backups cannot include the folder they are stored in")
-        own = plain + places.seen_under(browser.root, os.path.join(data, "cache"))
-        # An encrypted job may be pointed straight at the plain backups, to send them to the server.
-        return [o for o in own if not any(places.below(p, o) is not None for p in paths)]
+    def on_server(**options):
+        """An HTTP client for the server, signed in as this machine."""
+        s = db.get("server")
+        if not s:
+            raise HTTPException(409, "Pair with a server first")
+        return httpx.Client(base_url=f"https://{s['host']}:{s['port']}", verify=pinned_context(s["web_cert"]),
+                            headers={"Authorization": f"Bearer {s['token']}"}, timeout=60, **options)
 
-    def check(body):
-        skipped([inside(p) for p in body.paths], body.kind)
-
-    def same_disk(j):
-        """Plain backups on the same disk as the originals are lost with it."""
-        try:
-            return j["kind"] == "plain" and any(os.stat(inside(p)).st_dev == os.stat(plain_root).st_dev for p in j["paths"])
-        except OSError:
-            return False
+    def send_readable(j, paths, skip, on_progress):
+        s = db.get("server")
+        if not s:
+            raise HTTPException(409, "Pair with a server first")
+        filter_text = tunnel.rules([outside(p) for p in paths], j["excludes"], [outside(p) for p in skip])
+        return tunnel.send(f"wss://{s['host']}:{s['port']}/api/agent/readable/{j['uid']}?name={urllib.parse.quote(j['name'], safe='')}",
+                           pinned_context(s["web_cert"]), s["token"], browser.root, filter_text, on_progress)
 
     def job_row(jid):
         rows = db.q("SELECT * FROM jobs WHERE id=?", jid)
@@ -106,7 +106,11 @@ def build(data, require, port, web_cert_path):
                 "schedule": json.loads(j["schedule"])}
 
     def engine(j):
-        return restic() if j["kind"] == "encrypted" else Plain(os.path.join(plain_root, str(j["id"])))
+        if j["kind"] == "encrypted":
+            return restic()
+        if j["kind"] == "readable":
+            return RemoteReadable(on_server, j["uid"])
+        raise HTTPException(400, "This job kept its copies on this machine, which is no longer offered. Delete it and add a new one")
 
     contact = {"ok_at": time.time(), "error": "", "reply": None}
     wake, stopping = threading.Event(), threading.Event()
@@ -135,9 +139,8 @@ def build(data, require, port, web_cert_path):
         if not s:
             return
         try:
-            with httpx.Client(verify=pinned_context(s["web_cert"]), timeout=10) as c:
-                r = c.post(f"https://{s['host']}:{s['port']}/api/agent/report",
-                           headers={"Authorization": f"Bearer {s['token']}"}, json={"jobs": all_jobs()})
+            with on_server() as c:
+                r = c.post("/api/agent/report", json={"jobs": all_jobs()}, timeout=10)
             if r.status_code == 401:
                 contact.update(error="the server no longer accepts this machine", ok_at=0)
                 return
@@ -156,8 +159,8 @@ def build(data, require, port, web_cert_path):
             wake.clear()
 
     def status():
-        jobs, warn, s = all_jobs(), db.get("storage_warn"), db.get("server")
-        out = {"jobs": jobs, "problems": monitor.job_problems(jobs), "server": None, "storage": None, "plain_storage": None}
+        jobs, s = all_jobs(), db.get("server")
+        out = {"jobs": jobs, "problems": monitor.job_problems(jobs), "server": None, "storage": None}
         if s:
             connected = time.time() - contact["ok_at"] <= monitor.CONTACT_GRACE
             out["server"] = {"address": s["host"], "connected": connected, "last_contact": contact["ok_at"] or None}
@@ -169,9 +172,6 @@ def build(data, require, port, web_cert_path):
                 out["problems"] += monitor.low_disk("Backup server storage", reply["storage"])
                 if connected and not reply["store_running"]:
                     out["problems"].append("The storage service on the backup server is not running")
-        if any(j["kind"] == "plain" for j in jobs):
-            out["plain_storage"] = monitor.disk(plain_root, warn)
-            out["problems"] += monitor.low_disk("Plain backup disk", out["plain_storage"])
         return out
 
     def execute(j, run):
@@ -190,12 +190,13 @@ def build(data, require, port, web_cert_path):
             missing = [outside(p) for p in paths if not os.path.lexists(p)]
             if missing:
                 raise ResticError("Not found: " + ", ".join(missing))
-            skip = skipped(paths, j["kind"])
+            skip = places.seen_under(browser.root, os.path.join(data, "cache"))
             if j["kind"] == "encrypted":
                 summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"], skip=skip)
                 snapshot = summary["snapshot_id"]
             else:
-                snapshot, warnings = engine(j).backup(paths, j["excludes"], on_progress=on_progress, skip=skip)
+                engine(j)
+                snapshot, warnings = send_readable(j, paths, skip, lambda p: on_progress({**p, "current": [browser.root + f for f in p["current"]]}))
             status, message = ("warning" if warnings else "ok"), "\n".join(warnings[:50])
         except Exception as e:
             status, message = "failed", getattr(e, "detail", None) or str(e) or type(e).__name__
@@ -220,7 +221,7 @@ def build(data, require, port, web_cert_path):
 
     def with_next(j):
         _, following = around(Schedule(**j["schedule"]), datetime.datetime.now())
-        return {**j, "next": following and following.timestamp(), "same_disk": same_disk(j)}
+        return {**j, "next": following and following.timestamp()}
 
     @ui.get("/client")
     def overview():
@@ -294,15 +295,17 @@ def build(data, require, port, web_cert_path):
         except OSError as e:
             raise HTTPException(400, e.strerror) from None
 
+    def check(body):
+        paths = [outside(inside(p)) for p in body.paths]
+        if body.kind == "readable":
+            guarded(tunnel.rules, paths, body.excludes, [])
+
     @ui.post("/client/jobs")
     def add_job(body: Job):
         check(body)
-        # Never reuse the number of a deleted job, because its plain backups may still be in that folder.
-        used = [r["id"] for r in db.q("SELECT id FROM jobs")]
-        used += [int(n) for n in (os.listdir(plain_root) if os.path.isdir(plain_root) else []) if n.isdecimal()]
-        return db.q("INSERT INTO jobs(id,name,kind,paths,excludes,schedule,schedule_set) VALUES(?,?,?,?,?,?,?) RETURNING id",
-                    max(used, default=0) + 1, body.name, body.kind, json.dumps(body.paths), json.dumps(body.excludes),
-                    body.schedule.model_dump_json(), time.time())[0]
+        return db.q("INSERT INTO jobs(name,kind,paths,excludes,schedule,schedule_set,uid) VALUES(?,?,?,?,?,?,?) RETURNING id",
+                    body.name, body.kind, json.dumps(body.paths), json.dumps(body.excludes),
+                    body.schedule.model_dump_json(), time.time(), secrets.token_hex(4))[0]
 
     @ui.put("/client/jobs/{jid}")
     def edit_job(jid: int, body: Job):
@@ -317,16 +320,14 @@ def build(data, require, port, web_cert_path):
 
     @ui.delete("/client/jobs/{jid}")
     def delete_job(jid: int):
-        """Forgets the job. Its finished backups stay where they are."""
-        j = job_row(jid)
+        """Forgets the job. Its backups stay on the server."""
+        job_row(jid)
         # Holding this means no backup can be running, or start while the job goes away.
         if not busy.acquire(blocking=False):
             raise HTTPException(409, "Wait for the running backup to finish first")
         try:
             db.q("DELETE FROM jobs WHERE id=?", jid)
             db.q("DELETE FROM runs WHERE job=?", jid)
-            if j["kind"] == "plain" and not engine(j).snapshots():
-                shutil.rmtree(os.path.join(plain_root, str(jid)), ignore_errors=True)
         finally:
             busy.release()
         return {"ok": True}
@@ -338,17 +339,29 @@ def build(data, require, port, web_cert_path):
             raise HTTPException(409, "A backup is already running")
         return {"run": run}
 
+    @ui.get("/client/readable")
+    def readable_backups():
+        """Every readable backup the server holds for this machine, including those of deleted jobs."""
+        return guarded(RemoteReadable(on_server)._json, "")
+
     def engine_for(src):
         if src == "remote":
             return restic()
-        if not src.isdigit():
+        if re.fullmatch(r"readable\.[0-9a-f]{8}", src):
+            return RemoteReadable(on_server, src.partition(".")[2])
+        if not src.isdecimal():
             raise HTTPException(404, "No such job")
         return engine(job_row(int(src)))
 
     def snapshots_for(src):
         if src == "remote":
             return restic().listing(browser.outside)
-        j = job_row(int(src)) if src.isdigit() else engine_for(src)
+        if not src.isdecimal():
+            return engine_for(src).listing()
+        j = job_row(int(src))
+        if j["kind"] == "readable":
+            return [{**n, "name": j["name"]} for n in engine(j).listing()] if any(
+                b["id"] == j["uid"] for b in readable_backups()) else []
         return [{"id": r["snapshot"], "time": r["started"], "name": j["name"], "paths": j["paths"], "status": r["status"]}
                 for r in db.q("SELECT * FROM runs WHERE job=? AND snapshot IS NOT NULL ORDER BY id DESC", j["id"])]
 

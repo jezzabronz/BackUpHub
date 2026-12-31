@@ -1,7 +1,8 @@
-"""Plain storage: dated folders of normal files. Unchanged files are hard links."""
+"""Readable storage, kept on the server: dated folders of normal files. Unchanged files are hard links."""
 import datetime
 import os
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -15,7 +16,7 @@ ITEM = re.compile(r"(\S{2}).{9} (\d+) (.*)")
 COPIED = re.compile(r"\s+([\d,]+)\s+\d+%")
 
 
-class PlainError(Exception):
+class ReadableError(Exception):
     pass
 
 
@@ -40,10 +41,15 @@ class Progress:
 
     def read(self, stream):
         rest = b""
-        while chunk := os.read(stream.fileno(), 65536):
-            *lines, rest = re.split(rb"[\r\n]", rest + chunk)
-            for line in lines:
-                self.line(line.decode(errors="replace"))
+        while True:
+            # The timeout means the latest file is shown even while rsync has nothing new to say.
+            if select.select([stream], [], [], 0.5)[0]:
+                chunk = os.read(stream.fileno(), 65536)
+                if not chunk:
+                    return
+                *lines, rest = re.split(rb"[\r\n]", rest + chunk)
+                for line in lines:
+                    self.line(line.decode(errors="replace"))
             if time.monotonic() - self.sent > 0.4:
                 self.publish()
 
@@ -68,8 +74,9 @@ class Progress:
                    "files_total": self.files, "seconds_left": left, "current": [self.current] if self.current else []})
 
 
-class Plain:
-    archives = False
+class Readable:
+    archives = ("tar",)
+    prefixed = False  # paths are the machine's own, without /host in front
 
     def __init__(self, root):
         self.root = root
@@ -79,41 +86,38 @@ class Plain:
             return []
         return sorted(n for n in os.listdir(self.root) if NAME.fullmatch(n))
 
-    def backup(self, paths, excludes=(), now=None, on_progress=lambda p: None, skip=()):
-        """Returns (snapshot name, warnings). A failed run never looks like a snapshot, and leaves nothing behind.
+    def backup(self, source, now=None, on_progress=lambda p: None):
+        """source is rsync's arguments for where to copy from. Returns (snapshot name, warnings).
 
-        excludes are patterns. skip is exact folders.
+        A failed run never looks like a snapshot, and leaves nothing behind.
         """
-        os.makedirs(self.root, mode=0o700, exist_ok=True)
+        os.makedirs(self.root, exist_ok=True)
         name = (now or datetime.datetime.now()).strftime(STAMP)
         final = os.path.join(self.root, name)
         if os.path.exists(final):
-            raise PlainError(f"{name} already exists")
+            raise ReadableError(f"{name} already exists")
         partial = os.path.join(self.root, ".partial")
         old = self.snapshots()
         if os.path.lexists(partial):  # left by a crash or power cut
             shutil.rmtree(partial)
-        # rsync only treats a backslash as an escape when the pattern also has a wildcard in it.
-        exact = [re.sub(r"([\\*?\[])", r"\\\1", s) if re.search(r"[*?\[]", s) else s for s in skip]
-        leave_out = [f"--exclude={e}" for e in [*exact, *excludes]]
-        args = ["rsync", "-aHAX", "--numeric-ids", "--relative", "--delete", "--delete-excluded", *leave_out]
+        args = ["rsync", "-aHAX", "--numeric-ids", "--timeout=600"]
         if old:
             args.append("--link-dest=" + os.path.abspath(os.path.join(self.root, old[-1])))
-        files, size, new = self._count(args, paths)
+        files, size, new = self._count(args, source)
         free, keep = _room(self.root)
         if new > free - keep:
-            raise PlainError(f"Not enough space on the plain backup disk. This backup needs {_gib(new)} and {_gib(free)} is free. "
+            raise ReadableError(f"Not enough space on the server's backup disk. This backup needs {_gib(new)} and {_gib(free)} is free. "
                              f"{_gib(keep)} is always left free.")
 
         def watch(p):
             if _room(self.root)[0] < keep // 2:
-                raise PlainError("Stopped because the plain backup disk was nearly full. The unfinished copy was removed.")
+                raise ReadableError("Stopped because the server's backup disk was nearly full. The unfinished copy was removed.")
             on_progress(p)
 
         args += ["-ii", "-8", "--info=progress1", "--outbuf=L", "--out-format=%i %l %n"]
         try:
             with tempfile.TemporaryFile() as err:
-                with subprocess.Popen([*args, "--", *paths, partial + "/"], stderr=err, stdout=subprocess.PIPE) as p:
+                with subprocess.Popen([*args, *source, partial + "/"], stderr=err, stdout=subprocess.PIPE) as p:
                     try:
                         Progress(watch, files, size).read(p.stdout)
                     except BaseException:
@@ -123,17 +127,19 @@ class Plain:
                 errors = err.read().decode(errors="replace").strip()
             # 23: some files unreadable. 24: files vanished during the copy.
             if p.returncode not in (0, 23, 24):
-                raise PlainError(errors or f"rsync exited with {p.returncode}")
+                raise ReadableError(errors or f"rsync exited with {p.returncode}")
             os.rename(partial, final)
         except BaseException:
             shutil.rmtree(partial, ignore_errors=True)
             raise
         return name, errors.splitlines() if p.returncode else []
 
-    def _count(self, args, paths):
+    def _count(self, args, source):
         """(files, bytes to go through, bytes to copy). A dry run of the same command, so it follows the same rules."""
-        p = subprocess.run([*args, "--dry-run", "--stats", "--", *paths, self.root + "/.count/"],
+        p = subprocess.run([*args, "--dry-run", "--stats", *source, self.root + "/.count/"],
                            capture_output=True, text=True, errors="replace")
+        if p.returncode not in (0, 23, 24):
+            raise ReadableError(p.stderr.strip() or f"rsync exited with {p.returncode}")
         found = [re.search(pattern, p.stdout) for pattern in
                  (r"Number of files:.*?reg: ([\d,]+)", r"Total file size: ([\d,]+)", r"Total transferred file size: ([\d,]+)")]
         return [int(m[1].replace(",", "")) if m else 0 for m in found]
@@ -141,23 +147,23 @@ class Plain:
     def path(self, snapshot, path="/"):
         """Resolve a path inside a snapshot, refusing to pass through symlinks."""
         if not NAME.fullmatch(snapshot):
-            raise PlainError("Invalid snapshot name")
+            raise ReadableError("Invalid snapshot name")
         full = os.path.join(self.root, snapshot)
         parts = [p for p in path.split("/") if p]
         for i, part in enumerate(parts):
             if part in (".", ".."):
-                raise PlainError("Invalid path")
+                raise ReadableError("Invalid path")
             full = os.path.join(full, part)
             if i < len(parts) - 1 and os.path.islink(full):
-                raise PlainError("Path passes through a symbolic link")
+                raise ReadableError("Path passes through a symbolic link")
         if not os.path.lexists(full):
-            raise PlainError("Not found")
+            raise ReadableError("Not found")
         return full
 
     def ls(self, snapshot, path="/"):
         full = self.path(snapshot, path)
         if os.path.islink(full) or not os.path.isdir(full):
-            raise PlainError("Not a folder")
+            raise ReadableError("Not a folder")
         out = []
         for e in os.scandir(full):
             s = e.stat(follow_symlinks=False)
@@ -167,20 +173,68 @@ class Plain:
                         "type": kind, "size": s.st_size, "mtime": s.st_mtime})
         return sorted(out, key=lambda n: (n["type"] != "dir", n["name"].lower()))
 
+    def diff(self, old, new):
+        """[[path, "replaced" | "new" | "deleted"]] for the files that differ between two snapshots."""
+        out = []
+
+        def entries(folder):
+            return {e.name: e for e in os.scandir(folder)} if folder else {}
+
+        def walk(a, b, path):
+            before, after = entries(a), entries(b)
+            for name in sorted(before.keys() | after.keys()):
+                x, y = before.get(name), after.get(name)
+                xdir, ydir = (bool(e and e.is_dir(follow_symlinks=False)) for e in (x, y))
+                here = f"{path}/{name}"
+                if xdir or ydir:
+                    walk(x.path if xdir else None, y.path if ydir else None, here)
+                    x, y = None if xdir else x, None if ydir else y
+                if x and y:
+                    s, t = x.stat(follow_symlinks=False), y.stat(follow_symlinks=False)
+                    # Unchanged files are the same file on the disk. Otherwise ignore changes to only the owner or permissions.
+                    if s.st_ino != t.st_ino and (s.st_size, s.st_mtime_ns, stat.S_IFMT(s.st_mode)) != (t.st_size, t.st_mtime_ns, stat.S_IFMT(t.st_mode)):
+                        out.append([here, "replaced"])
+                elif x or y:
+                    out.append([here, "deleted" if x else "new"])
+        walk(self.path(old), self.path(new), "")
+        # A name that is not valid text would otherwise stop the whole answer from being sent.
+        return [[p.encode("utf-8", "replace").decode(), what] for p, what in out]
+
+    def versions(self, path):
+        """{snapshot: {size, mtime}} for every snapshot that holds this file."""
+        out = {}
+        for snapshot in self.snapshots():
+            try:
+                s = os.lstat(self.path(snapshot, path))
+            except (ReadableError, OSError):
+                continue
+            if stat.S_ISREG(s.st_mode):
+                out[snapshot] = {"size": s.st_size, "mtime": s.st_mtime}
+        return out
+
     def open_file(self, snapshot, path):
         full = self.path(snapshot, path)
         if not stat.S_ISREG(os.lstat(full).st_mode):
-            raise PlainError("Not a regular file")
+            raise ReadableError("Not a regular file")
         return open(full, "rb")
+
+    def open_archive(self, snapshot, path, kind="tar", root=""):
+        full = self.path(snapshot, path)
+        top = path.strip("/") == ""
+        where, what = (full, ".") if top else (os.path.dirname(full), "./" + os.path.basename(full))
+        return subprocess.Popen(["tar", "-c", "--numeric-owner", "--xattrs", "--acls", "-C", where, "--", what],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def restore(self, snapshot, path, target, root=""):
         full = self.path(snapshot, path)
         os.makedirs(target, exist_ok=True)
         # Copy, never link: editing a restored file must not change the backup.
-        p = subprocess.run(["rsync", "-aHAX", "--numeric-ids", "--", full + ("/" if path == root else ""), target + "/"],
+        p = subprocess.run(["rsync", "-aHAX", "--numeric-ids", "--", full + ("/" if path.strip("/") == "" else ""), target + "/"],
                            capture_output=True, text=True)
         if p.returncode:
-            raise PlainError(p.stderr.strip())
+            raise ReadableError(p.stderr.strip())
 
-    def delete(self, snapshot):
-        shutil.rmtree(self.path(snapshot))
+    def listing(self):
+        """Snapshots, newest first, in the form the web page uses."""
+        return [{"id": n, "time": datetime.datetime.strptime(n, STAMP).timestamp(), "name": "", "paths": [], "status": "ok"}
+                for n in reversed(self.snapshots())]

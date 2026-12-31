@@ -1,5 +1,5 @@
 """A real client and server, each in its own process, talking over TLS."""
-import base64, io, json, os, sqlite3, subprocess, sys, tempfile, time, unittest, zipfile
+import base64, io, json, os, sqlite3, subprocess, sys, tarfile, tempfile, time, unittest, zipfile
 import httpx
 
 PW = "correct horse battery"
@@ -34,13 +34,18 @@ class E2E(unittest.TestCase):
 
     def setUp(self):
         self.t = tempfile.mkdtemp()
-        for d in ("host/docs/sub", "plain", "targets/usb", "storage"):
+        # Locally, 1 GB takes a second, which is too quick to watch or interrupt. Slow down only the real copy.
+        os.makedirs(f"{self.t}/bin")
+        with open(f"{self.t}/bin/rsync", "w") as f:
+            f.write('#!/bin/sh\ncase "$*" in *--outbuf*) exec /usr/bin/rsync --bwlimit=200M "$@";; esac\nexec /usr/bin/rsync "$@"\n')
+        os.chmod(f"{self.t}/bin/rsync", 0o755)
+        for d in ("host/docs/sub", "targets/usb", "storage"):
             os.makedirs(f"{self.t}/{d}")
         with open(f"{self.t}/host/docs/sub/été #1.txt", "w") as f:
             f.write("version one")
-        self.s, sd = self.start("server", 9443, HUB_STORAGE=f"{self.t}/storage",
+        self.s, sd = self.start("server", 9443, PATH=f"{self.t}/bin:{os.environ['PATH']}", HUB_STORAGE=f"{self.t}/storage",
                                 HUB_HOST_ROOT=f"{self.t}/host", HUB_TARGETS=f"{self.t}/targets")
-        self.c, cd = self.start("client", 9444, HUB_HOST_ROOT=f"{self.t}/host", HUB_PLAIN=f"{self.t}/plain",
+        self.c, cd = self.start("client", 9444, HUB_HOST_ROOT=f"{self.t}/host",
                                 HUB_TARGETS=f"{self.t}/targets")
         self.setup_login(self.s, sd)
         self.setup_login(self.c, cd)
@@ -104,15 +109,54 @@ class E2E(unittest.TestCase):
         self.ok(self.s.delete(f"/server/clients/{client['id']}"))
         self.assertEqual(self.run_job(jid)["status"], "failed")
 
-    def test_plain_backup_restore(self):
-        self.roundtrip("plain")
+    def test_readable_backup_restore(self):
+        self.pair()
+        self.roundtrip("readable")
+        # On the server's disk they are ordinary files, and the server's page needs no recovery key.
+        client = self.ok(self.s.get("/server"))["clients"][0]
+        job = client["readable"][0]
+        top = f"{self.t}/storage/readable/home-{client['id']}/readable-{job['id']}"
+        snap = os.listdir(top)[0]
+        with open(f"{top}/{snap}/docs/sub/été #1.txt") as f:
+            self.assertEqual(f.read(), "version one")
+        self.check_files(self.s, f"/server/sources/{client['id']}.{job['id']}", snap)
+        base = f"/client/sources/readable.{job['id']}/{snap}"
+        tar = self.c.get(f"{base}/download", params={"path": "/docs", "archive": "tar"})
+        self.assertIn("./docs/sub/été #1.txt", tarfile.open(fileobj=io.BytesIO(tar.content)).getnames())
+        self.assertEqual(self.c.get(f"{base}/files", params={"path": "/nope"}).status_code, 400)
+        # Everything, into an empty folder.
+        self.ok(self.c.post(f"{base}/restore", json={"path": "/", "target": "usb", "folder": "all"}))
+        self.until(lambda: self.ok(self.c.get("/restores"))[0], lambda r: r["status"] == "ok")
+        self.assertTrue(os.path.exists(f"{self.t}/targets/usb/all/docs/sub/été #1.txt"))
+        agent = f"https://127.0.0.1:9443/api/agent/readable/{job['id']}/snapshots"
+        self.assertEqual(httpx.get(agent, verify=False).status_code, 401)
+        self.assertEqual(httpx.get(agent, verify=False, headers={"Authorization": "Bearer x"}).status_code, 401)
+        self.ok(self.s.delete(f"/server/clients/{client['id']}"))
+        r = self.run_job(1)
+        self.assertEqual((r["status"], "refused" in r["message"]), ("failed", True), r)
+
+    def test_readable_survives_a_lost_client(self):
+        self.pair()
+        jid = self.ok(self.c.post("/client/jobs", json={"name": "a/../b", "kind": "readable", "paths": ["/docs"]}))["id"]
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        with open(f"{self.t}/host/docs/big.bin", "wb") as f:
+            for _ in range(40):
+                f.write(os.urandom(25_000_000))
+        self.ok(self.c.post(f"/client/jobs/{jid}/run"))
+        self.until(lambda: self.ok(self.c.get("/client/progress"))["running"], lambda r: r and r["progress"] and r["progress"]["percent"])
+        self.procs["client"].kill()
+        top = f"{self.t}/storage/readable"
+        for _ in range(2):
+            top = os.path.join(top, os.listdir(top)[0])
+        self.assertTrue(os.path.basename(top).startswith("a_.._b-"), top)
+        self.until(lambda: os.listdir(top), lambda names: len(names) == 1 and names[0] != ".partial")
 
     def test_live_progress(self):
         self.pair()
         with open(f"{self.t}/host/docs/big.bin", "wb") as f:
             for _ in range(40):
                 f.write(os.urandom(25_000_000))
-        for kind in ("encrypted", "plain"):
+        for kind in ("encrypted", "readable"):
             with self.subTest(kind):
                 jid = self.ok(self.c.post("/client/jobs", json={"name": kind, "kind": kind, "paths": ["/docs"]}))["id"]
                 self.ok(self.c.post(f"/client/jobs/{jid}/run"))
@@ -128,26 +172,85 @@ class E2E(unittest.TestCase):
                 self.assertEqual(self.ok(self.c.get("/client"))["runs"][0]["status"], "ok")
 
     def test_edit_and_delete_jobs(self):
-        job = {"name": "one", "kind": "plain", "paths": ["/docs"], "schedule": {"freq": "daily", "time": "02:00"}}
+        self.pair()
+        job = {"name": "one", "kind": "readable", "paths": ["/docs"], "schedule": {"freq": "daily", "time": "02:00"}}
         jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
         self.assertEqual(self.run_job(jid)["status"], "ok")
         self.assertEqual(self.c.put(f"/client/jobs/{jid}", json={**job, "kind": "encrypted"}).status_code, 400)
         self.assertEqual(self.c.put("/client/jobs/99", json=job).status_code, 404)
         self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "name": "two", "excludes": ["*.txt"]}))
         shown = self.ok(self.c.get("/client"))["jobs"][0]
-        self.assertEqual((shown["name"], shown["excludes"], shown["same_disk"]), ("two", ["*.txt"], True))
+        self.assertEqual((shown["name"], shown["excludes"]), ("two", ["*.txt"]))
         time.sleep(1.1)  # backups are named to the second
         second = self.run_job(jid)["snapshot"]
         self.assertEqual(self.ok(self.c.get(f"/client/sources/{jid}/{second}/files", params={"path": "/docs/sub"})), [])
         self.ok(self.c.delete(f"/client/jobs/{jid}"))
         d = self.ok(self.c.get("/client"))
-        self.assertEqual((d["jobs"], d["runs"], len(os.listdir(f"{self.t}/plain/{jid}"))), ([], [], 2))
+        self.assertEqual((d["jobs"], d["runs"]), ([], []))
+        # The old backups are still there, and a new job with the same name does not mix with them.
+        kept = self.ok(self.c.get("/client/readable"))
+        self.assertEqual([k["name"] for k in kept], ["one"])
+        self.assertEqual(len(self.ok(self.c.get(f"/client/sources/readable.{kept[0]['id']}/snapshots"))), 2)
         new = self.ok(self.c.post("/client/jobs", json=job))["id"]
-        self.assertGreater(new, jid)
         self.assertEqual(self.ok(self.c.get(f"/client/sources/{new}/snapshots")), [])
+        self.assertEqual(self.c.post("/client/jobs", json={**job, "kind": "plain"}).status_code, 422)
+
+    def versions_and_changes(self, kind):
+        self.pair()
+        jid = self.ok(self.c.post("/client/jobs", json={"name": kind, "kind": kind, "paths": ["/docs"]}))["id"]
+        for text in ("first", "second!", None):
+            if text:
+                with open(f"{self.t}/host/docs/v.txt", "w") as f:
+                    f.write(text)
+            else:
+                os.remove(f"{self.t}/host/docs/v.txt")
+            self.assertEqual(self.run_job(jid)["status"], "ok")
+            time.sleep(1.1)  # readable backups are named to the second
+        base = f"/client/sources/{jid}"
+        top = self.ok(self.c.get(f"{base}/changes"))
+        self.assertEqual(([(f["path"], f["count"]) for f in top["folders"]], top["compared"]), ([("/docs", 1)], 2))
+        self.assertEqual([(f["path"], f["what"], f["times"]) for f in self.ok(self.c.get(f"{base}/changes", params={"path": "/docs"}))["files"]],
+                         [("/docs/v.txt", "deleted", 2)])
+        # A deleted file still offers both versions, each with its own contents.
+        found = self.ok(self.c.get(f"{base}/versions", params={"path": "/docs/v.txt"}))
+        self.assertEqual([self.c.get(f"{base}/{v['snapshot']}/download", params={"path": "/docs/v.txt"}).text for v in found], ["second!", "first"])
+        self.assertEqual(self.c.get(f"{base}/versions", params={"path": "/docs/../x"}).status_code, 400)
+
+    def viewing(self, kind):
+        self.pair()
+        evil = "<script>document.title = 'ran'; fetch('/api/logout', {method: 'POST'})</script><p>hello</p>"
+        for name, data in (("p.html", evil.encode()), ("n.txt", "é".encode()), ("i.png", b"\x89PNG123"), ("prog", b"\x7fELF\0"), ("z.zip", b"PK"), ("empty.txt", b"")):
+            with open(f"{self.t}/host/docs/{name}", "wb") as f:
+                f.write(data)
+        jid = self.ok(self.c.post("/client/jobs", json={"name": kind, "kind": kind, "paths": ["/docs"]}))["id"]
+        base = f"/client/sources/{jid}/{self.run_job(jid)['snapshot']}"
+        names = {n["name"]: n["view"] for n in self.ok(self.c.get(f"{base}/files", params={"path": "/docs"}))}
+        self.assertEqual([names[n] for n in ("p.html", "n.txt", "i.png", "prog", "z.zip")], ["page", "text", "media", "text", None])
+        get = lambda n: self.c.get(f"{base}/download", params={"path": f"/docs/{n}", "show": "true"})
+        for name, kind_, data in (("p.html", "text/html", evil.encode()), ("n.txt", "text/plain", "é".encode()), ("i.png", "image/png", b"\x89PNG123"), ("empty.txt", "text/plain", b"")):
+            r = get(name)
+            self.assertEqual((r.status_code, r.headers["content-type"].split(";")[0], r.content), (200, kind_, data), name)
+            self.assertTrue(r.headers["content-disposition"].startswith("inline"))
+            self.assertEqual(r.headers["x-content-type-options"], "nosniff")
+        self.assertIn("sandbox", get("p.html").headers["content-security-policy"])
+        self.assertEqual((get("prog").status_code, get("z.zip").status_code), (415, 415))
+        self.assertTrue(self.c.get(f"{base}/download", params={"path": "/docs/p.html"}).headers["content-disposition"].startswith("attachment"))
+
+    def test_viewing_encrypted(self):
+        self.viewing("encrypted")
+
+    def test_viewing_readable(self):
+        self.viewing("readable")
+
+    def test_versions_encrypted(self):
+        self.versions_and_changes("encrypted")
+
+    def test_versions_readable(self):
+        self.versions_and_changes("readable")
 
     def test_missing_folder_fails_loudly(self):
-        jid = self.ok(self.c.post("/client/jobs", json={"name": "x", "kind": "plain", "paths": ["/nope"]}))["id"]
+        self.pair()
+        jid = self.ok(self.c.post("/client/jobs", json={"name": "x", "kind": "readable", "paths": ["/nope"]}))["id"]
         r = self.run_job(jid)
         self.assertEqual(r["status"], "failed")
         self.assertIn("/nope", r["message"])
@@ -186,7 +289,7 @@ class E2E(unittest.TestCase):
         # A brand new machine takes over, and the old one is cut off.
         code = self.ok(self.s.post(f"/server/clients/{cid}/replace"))["code"]
         new, nd = self.start("client", 9445, HUB_DATA=f"{self.t}/client2", HUB_HOST_ROOT=f"{self.t}/host",
-                             HUB_PLAIN=f"{self.t}/plain", HUB_TARGETS=f"{self.t}/targets")
+                             HUB_TARGETS=f"{self.t}/targets")
         self.setup_login(new, f"{self.t}/client2")
         self.assertEqual(new.post("/client/pair", json={"code": code}).status_code, 400)
         self.ok(new.post("/client/pair", json={"code": code, "recovery_key": self.key}))
@@ -204,7 +307,8 @@ class E2E(unittest.TestCase):
         self.assertEqual(len(self.ok(s2.get(f"/server/sources/{cid}/snapshots"))), 1)
 
     def test_schedule_runs_by_itself(self):
-        job = {"name": "s", "kind": "plain", "paths": ["/docs"]}
+        self.pair()
+        job = {"name": "s", "kind": "readable", "paths": ["/docs"]}
         jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
         self.assertEqual(self.c.put(f"/client/jobs/{jid}", json={**job, "schedule": {"freq": "weekly"}}).status_code, 422)
         self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "schedule": {"freq": "daily", "time": "02:00"}}))

@@ -4,7 +4,7 @@ import httpx
 from playwright.sync_api import expect, sync_playwright
 
 t, PW, SHOTS = tempfile.mkdtemp(), "correct horse battery", "/shots"
-for d in ("host/docs", "plain", "targets/mnt", "storage"):
+for d in ("host/docs", "targets/mnt", "storage"):
     os.makedirs(f"{t}/{d}")
 EVIL = "<img src=x onerror=alert(1)>.txt"
 with open(f"{t}/host/docs/{EVIL}", "w") as f:
@@ -21,7 +21,7 @@ def start(role, port, **env):
 
 try:
     start("server", 9443, HUB_STORAGE=f"{t}/storage", HUB_HOST_ROOT=f"{t}/host", HUB_TARGETS=f"{t}/targets")
-    start("client", 9444, HUB_HOST_ROOT=f"{t}/host", HUB_PLAIN=f"{t}/plain", HUB_TARGETS=f"{t}/targets")
+    start("client", 9444, HUB_HOST_ROOT=f"{t}/host", HUB_TARGETS=f"{t}/targets")
     with sync_playwright() as p:
         b = p.chromium.launch(executable_path="/usr/bin/chromium", args=["--no-sandbox"])
         problems = []
@@ -107,10 +107,73 @@ try:
             pg.get_by_role("button", name="Restore", exact=True).click()
             pg.get_by_label("New folder").fill(folder)
             pg.get_by_role("button", name="Start restore").click()
-            expect(pg.get_by_text("Finished.")).to_be_visible(timeout=20000)
+            expect(pg.get_by_text(re.compile(rf"^Finished\..*mnt/{folder}$"))).to_be_visible(timeout=20000)
             assert [f for _, _, fs in os.walk(f"{t}/targets/mnt/{folder}") for f in fs] == [EVIL]
+        c.get_by_label("Name", exact=True).fill("Notes")
+        c.get_by_label("Storage", exact=True).select_option("readable")
+        c.locator(".item", has_text="docs/").get_by_role("button", name="Add", exact=True).click()
+        c.screenshot(path=f"{SHOTS}/readable.png", full_page=True)
+        c.get_by_role("button", name="Save job").click()
+        expect(c.get_by_text("Readable, on the server: /docs")).to_be_visible()
+        c.get_by_role("button", name="Back up now").last.click()
+        expect(c.get_by_text("Last run ok")).to_have_count(2, timeout=20000)
+        c.get_by_role("button", name="Browse all backups").click()
+        c.get_by_role("button", name="Browse Notes").click()
+        expect(c.get_by_role("button", name="docs/")).to_be_visible()
+        c.get_by_role("button", name="Back", exact=True).click()
+        c.get_by_role("button", name="Back", exact=True).click()
         c.get_by_role("button", name="Browse and restore").first.click()
         walk(c, "from-client")
+        # A web page from a backup is shown, but its script must not run.
+        with open(f"{t}/host/docs/page.html", "w") as f:
+            f.write("<title>safe</title><p>shown</p><script>document.title = 'ran'</script>")
+        # A file that was replaced and then deleted: find it, and get the older version back.
+        c.get_by_role("button", name="Back", exact=True).click()
+        for text in ("first", "second!", None):
+            if text:
+                with open(f"{t}/host/docs/report.txt", "w") as f:
+                    f.write(text)
+            else:
+                os.remove(f"{t}/host/docs/report.txt")
+                os.remove(f"{t}/host/docs/page.html")
+            time.sleep(1.1)
+            state = lambda: c.evaluate("() => fetch('/api/client').then(r => r.json())")["runs"]
+            last = state()[0]["id"]
+            c.get_by_role("button", name="Back up now").last.click()
+            for _ in range(75):
+                run = state()[0]
+                if run["id"] != last and run["status"] != "running":
+                    break
+                time.sleep(0.2)
+            assert run["id"] != last and run["status"] == "ok", run
+        c.get_by_role("button", name="Browse and restore").last.click()
+        c.get_by_role("button", name="Recently changed files").click()
+        expect(c.get_by_text("2 changed files, latest")).to_be_visible(timeout=10000)
+        c.get_by_role("button", name="docs/").click()
+        expect(c.get_by_text("Deleted", exact=True)).to_have_count(2)
+        c.locator(".item", has_text="report.txt").get_by_role("button", name="Versions").click()
+        expect(c.locator(".version")).to_have_count(2)
+        c.screenshot(path=f"{SHOTS}/versions.png", full_page=True)
+        with c.expect_popup() as shown:
+            c.evaluate("""() => fetch('/api/client').then(r => r.json()).then(d => {
+                const job = d.runs[0].job, snap = d.runs[1].snapshot;
+                window.open('/api/client/sources/' + job + '/' + snap + '/download?show=true&path=/docs/page.html'); })""")
+        expect(shown.value.get_by_text("shown")).to_be_visible()
+        assert shown.value.title() == "safe", "a script from a backup ran"
+        problems[:] = [x for x in problems if "sandboxed" not in x]  # the browser says that it blocked the script
+        shown.value.close()
+        c.get_by_label("Find by name").fill("nothing like this")
+        c.get_by_label("Find by name").press("Enter")
+        expect(c.get_by_text("No matching changes")).to_be_visible()
+        with c.expect_popup() as shown:
+            c.locator(".version").last.get_by_role("link", name="Open").click()
+        expect(shown.value.get_by_text("first")).to_be_visible()
+        shown.value.close()
+        c.locator(".version").last.get_by_role("button", name="Restore this version").click()
+        c.get_by_label("New folder").fill("older")
+        c.get_by_role("button", name="Start restore").click()
+        expect(c.get_by_text(re.compile(r"^Finished\..*mnt/older$"))).to_be_visible(timeout=20000)
+        assert [open(os.path.join(d, f)).read() for d, _, fs in os.walk(f"{t}/targets/mnt/older") for f in fs] == ["first"]
         expect(s.get_by_text("Docs: ok")).to_be_visible(timeout=15000)
         s.screenshot(path=f"{SHOTS}/server.png", full_page=True)
         # The client dies: everything below uses the server alone.
@@ -135,6 +198,10 @@ try:
         assert zipfile.is_zipfile(d.value.path())
         walk(s, "from-server")
         s.screenshot(path=f"{SHOTS}/server-restore.png", full_page=True)
+        # Readable backups need no key.
+        s.get_by_role("button", name="Lock", exact=True).click()
+        s.get_by_role("button", name="Browse Notes").click()
+        walk(s, "from-readable")
         s.set_viewport_size({"width": 390, "height": 800})
         assert s.evaluate("document.documentElement.scrollWidth") <= 390, "server page scrolls sideways on a phone"
         b.close()

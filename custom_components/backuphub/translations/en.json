@@ -33,8 +33,6 @@
     "sensor": {
       "storage_used": {"name": "Backup storage used"},
       "storage_free": {"name": "Backup storage free"},
-      "plain_storage_used": {"name": "Plain backup disk used"},
-      "plain_storage_free": {"name": "Plain backup disk free"},
       "job_success": {"name": "{job} last good backup"},
       "job_status": {
         "name": "{job} status",

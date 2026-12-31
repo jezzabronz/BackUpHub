@@ -11,7 +11,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
     def build(status):
         found = {}
-        for where in ("storage", "plain_storage"):
+        for where in ("storage",):
             if status.get(where):
                 found[f"{where}_used"] = lambda w=where: Used(coordinator, w)
                 found[f"{where}_free"] = lambda w=where: Free(coordinator, w)

@@ -44,13 +44,14 @@ def main():
     @app.middleware("http")
     async def headers(request, call_next):
         r = await call_next(request)
-        r.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        r.headers.setdefault("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         r.headers["X-Content-Type-Options"] = "nosniff"
         r.headers["Referrer-Policy"] = "no-referrer"
         r.headers["Cache-Control"] = "no-store"
         return r
 
-    uvicorn.run(app, host="0.0.0.0", port=port, ssl_certfile=crt, ssl_keyfile=key, log_level="warning")
+    uvicorn.run(app, host="0.0.0.0", port=port, ssl_certfile=crt, ssl_keyfile=key, log_level="warning", ws_ping_timeout=60,
+                timeout_graceful_shutdown=5)  # otherwise an idle browser tab can hold up stopping
 
 
 main()

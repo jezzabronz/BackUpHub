@@ -3,7 +3,7 @@ import http.server, json, os, queue, subprocess, sys, tempfile, threading, time
 import httpx
 
 t, PW, HA, pushes, procs = tempfile.mkdtemp(), "correct horse battery", "http://127.0.0.1:8123", queue.Queue(), {}
-for d in ("host/docs", "plain", "targets", "storage"):
+for d in ("host/docs", "targets", "storage"):
     os.makedirs(f"{t}/{d}")
 
 
@@ -32,7 +32,7 @@ def wait(what, fn, seconds=30):
 def start(role, port):
     procs[role] = subprocess.Popen([sys.executable, "-m", "app"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env={
         **os.environ, "HUB_ROLE": role, "HUB_PORT": str(port), "HUB_DATA": f"{t}/{role}", "HUB_STORAGE": f"{t}/storage", "HUB_HOST_ROOT": f"{t}/host",
-        "HUB_PLAIN": f"{t}/plain", "HUB_TARGETS": f"{t}/targets", "HUB_HEARTBEAT": "1", "HUB_CONTACT_GRACE": "4"})
+        "HUB_TARGETS": f"{t}/targets", "HUB_HEARTBEAT": "1", "HUB_CONTACT_GRACE": "4"})
     c = httpx.Client(base_url=f"https://127.0.0.1:{port}/api", verify=False, timeout=40)
     wait(role, lambda: c.get("/state").status_code == 200)
     if os.path.exists(f"{t}/{role}/setup-code"):

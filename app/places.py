@@ -1,7 +1,7 @@
 """Finds where one of our own folders shows up inside the machine being backed up.
 
-The plain backup folder is mounted at /plain, but it is also part of the machine's disk, which we see at
-/host. Backing it up into itself would fill the disk, so backups need to know its path under /host.
+Our data folder is mounted at /data, but it is also part of the machine's disk, which we see at /host. Its
+cache changes during every backup and is not worth keeping, so backups need to know its path under /host.
 """
 import os
 import re

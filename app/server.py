@@ -1,4 +1,5 @@
-"""Server role: approves clients and stores their encrypted backups."""
+"""Server role: approves clients and stores their backups."""
+import asyncio
 import base64
 import hashlib
 import json
@@ -9,13 +10,15 @@ import subprocess
 import threading
 import time
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import certs, monitor
-from .browser import Browser, guarded
+from . import certs, monitor, tunnel
+from .browser import Browser, chunks, guarded
 from .core import DB, digest
 from .encrypted import Restic
+from .readable import Readable
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS invites(secret TEXT PRIMARY KEY, name TEXT, expires REAL, client TEXT);
@@ -113,8 +116,37 @@ def build(data, require, port, web_cert):
 
     browser, unlocked = Browser(), {}
 
-    def engine_for(cid):
+    readable_root = os.path.join(storage, "readable")
+
+    def folders(where, end):
+        """Folders are named for people, and end with an id so that a rename or a repeated name does no harm."""
+        if not os.path.isdir(where):
+            return []
+        found = [(re.fullmatch(rf"(.*)-({end})", n), n) for n in sorted(os.listdir(where))]
+        return [(m[2], m[1], os.path.join(where, n)) for m, n in found if m and os.path.isdir(os.path.join(where, n))]
+
+    def readable_jobs(cid):
+        """[(job id, name, folder)] of this client's readable backups, including those of deleted jobs."""
+        return [j for _, _, folder in folders(readable_root, re.escape(cid)) for j in folders(folder, "[0-9a-f]{8}")]
+
+    def readable(cid, uid):
+        for i, _, folder in readable_jobs(cid):
+            if i == uid:
+                return Readable(folder)
+        raise HTTPException(404, "There are no backups here yet")
+
+    def new_folder(client, uid, name):
+        def safe(s, otherwise):
+            return re.sub(r"[^\w .()-]", "_", s).strip(" .")[:60] or otherwise
+        mine = folders(readable_root, re.escape(client["id"]))
+        top = mine[0][2] if mine else os.path.join(readable_root, f"{safe(client['name'], 'client')}-{client['id']}")
+        return os.path.join(top, f"{safe(name, 'backup')}-{uid}")
+
+    def engine_for(src):
         """The recovery key is only ever held in memory, for 30 minutes after its last use."""
+        cid, _, uid = src.partition(".")
+        if uid:
+            return readable(cid, uid)
         for k in [k for k, v in unlocked.items() if v[1] < time.time()]:
             unlocked.pop(k, None)
         if cid not in unlocked:
@@ -123,7 +155,7 @@ def build(data, require, port, web_cert):
         unlocked[cid] = (repo, time.time() + 1800)
         return repo
 
-    browser.attach(ui, "/server/sources/{src}", engine_for, lambda cid: engine_for(cid).listing(browser.outside))
+    browser.attach(ui, "/server/sources/{src}", engine_for, lambda src: engine_for(src).listing(*([] if "." in src else [browser.outside])))
 
     def adopt_unknown():
         """List backups found on the disk even if this server's own database was lost."""
@@ -131,6 +163,9 @@ def build(data, require, port, web_cert):
             if re.fullmatch(r"c[0-9a-f]{12}", name) and os.path.isfile(os.path.join(storage, name, "config")):
                 db.q("INSERT OR IGNORE INTO clients(id,name,pw_sha1,token,created,revoked) VALUES(?,?,'','',?,1)",
                      name, f"Found on disk ({name})", time.time())
+        for cid, name, _ in folders(readable_root, "c[0-9a-f]{12}"):
+            db.q("INSERT OR IGNORE INTO clients(id,name,pw_sha1,token,created,revoked) VALUES(?,?,'','',?,1)",
+                 cid, f"{name}, found on disk", time.time())
 
     def client_row(cid):
         rows = db.q("SELECT * FROM clients WHERE id=?", cid)
@@ -157,7 +192,9 @@ def build(data, require, port, web_cert):
         fs = os.statvfs(storage)
         return {"address": db.get("address"), "store_running": store.running(),
                 "disk_total": fs.f_blocks * fs.f_frsize, "disk_free": fs.f_bavail * fs.f_frsize,
-                "clients": db.q("SELECT id,name,created,last_seen,last_status,revoked FROM clients ORDER BY name")}
+                "clients": [{**c, "encrypted": os.path.isfile(os.path.join(storage, c["id"], "config")),
+                             "readable": [{"id": i, "name": n} for i, n, _ in readable_jobs(c["id"])]}
+                            for c in db.q("SELECT id,name,created,last_seen,last_status,revoked FROM clients ORDER BY name")]}
 
     @ui.put("/server/address")
     def set_address(body: Address):
@@ -209,6 +246,64 @@ def build(data, require, port, web_cert):
         store.restart()
         with open(store.cert) as f:
             return {"id": cid, "password": pw, "token": token, "store_port": store_port, "store_cert": f.read()}
+
+    def agent(request):
+        token = request.headers.get("authorization", "").removeprefix("Bearer ")
+        rows = db.q("SELECT id, name FROM clients WHERE token=? AND revoked=0", digest(token)) if token else []
+        if not rows:
+            raise HTTPException(401, "Unknown client")
+        return rows[0]
+
+    receiving = {}
+
+    @public.websocket("/readable/{uid}")
+    async def receive(ws: WebSocket, uid: str, name: str):
+        try:
+            client = agent(ws)
+        except HTTPException:
+            return await ws.close(1008)
+        if not re.fullmatch(r"[0-9a-f]{8}", uid):
+            return await ws.close(1008)
+        await ws.accept()
+        lock = receiving.setdefault((client["id"], uid), asyncio.Lock())
+        if lock.locked():
+            await ws.send_text(json.dumps({"type": "failed", "message": "The server is still tidying up the last attempt. Try again shortly"}))
+        else:
+            async with lock:
+                known = [f for i, _, f in readable_jobs(client["id"]) if i == uid]
+                await tunnel.receive(ws, Readable(known[0] if known else new_folder(client, uid, name)))
+        try:
+            await ws.close()
+        except RuntimeError:
+            pass  # the client had already gone
+
+    @public.get("/readable/")
+    def readable_list(request: Request):
+        return [{"id": i, "name": n} for i, n, _ in readable_jobs(agent(request)["id"])]
+
+    @public.get("/readable/{uid}/snapshots")
+    def readable_snapshots(uid: str, request: Request):
+        return readable(agent(request)["id"], uid).listing()
+
+    @public.get("/readable/{uid}/{snap}/files")
+    def readable_files(uid: str, snap: str, path: str, request: Request):
+        return guarded(readable(agent(request)["id"], uid).ls, snap, path)
+
+    @public.get("/readable/{uid}/{snap}/diff")
+    def readable_diff(uid: str, snap: str, old: str, request: Request):
+        return guarded(readable(agent(request)["id"], uid).diff, old, snap)
+
+    @public.get("/readable/{uid}/versions")
+    def readable_versions(uid: str, path: str, request: Request):
+        return guarded(readable(agent(request)["id"], uid).versions, path)
+
+    @public.get("/readable/{uid}/{snap}/file")
+    def readable_file(uid: str, snap: str, path: str, request: Request):
+        return StreamingResponse(chunks(guarded(readable(agent(request)["id"], uid).open_file, snap, path)), media_type="application/octet-stream")
+
+    @public.get("/readable/{uid}/{snap}/tar")
+    def readable_tar(uid: str, snap: str, path: str, request: Request):
+        return StreamingResponse(chunks(guarded(readable(agent(request)["id"], uid).open_archive, snap, path)), media_type="application/octet-stream")
 
     @public.post("/report")
     def report(body: Report, request: Request):

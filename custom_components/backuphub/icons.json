@@ -27,12 +27,6 @@
       "storage_free": {
         "default": "mdi:harddisk"
       },
-      "plain_storage_used": {
-        "default": "mdi:chart-donut"
-      },
-      "plain_storage_free": {
-        "default": "mdi:harddisk"
-      },
       "job_success": {
         "default": "mdi:calendar-check"
       },

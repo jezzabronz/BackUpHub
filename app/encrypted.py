@@ -11,7 +11,8 @@ class ResticError(Exception):
 
 
 class Restic:
-    archives = True
+    archives = ("zip", "tar")
+    prefixed = True  # paths start with /host, as the client saw them
 
     def __init__(self, repo, password, cacert=None, cache_dir=None, connect_timeout=30):
         self.connect_timeout = connect_timeout
@@ -96,6 +97,23 @@ class Restic:
             if "path" in n and "name" in n and os.path.dirname(n["path"]) == path and n["path"] != path:
                 out.append({k: n.get(k) for k in ("name", "path", "type", "size", "mtime")})
         return sorted(out, key=lambda n: (n["type"] != "dir", n["name"].lower()))
+
+    def diff(self, old, new):
+        """[[path, "replaced" | "new" | "deleted"]] for the files that differ between two snapshots."""
+        out = []
+        for line in self._run("diff", _id(old), _id(new)).splitlines():
+            m = json.loads(line)
+            if m.get("message_type") == "change" and not m["path"].endswith("/"):
+                what = {"+": "new", "-": "deleted"}.get(m["modifier"][:1]) or ("replaced" if set("MT") & set(m["modifier"]) else None)
+                if what:
+                    out.append([m["path"], what])
+        return out
+
+    def versions(self, path):
+        """{snapshot: {size, mtime}} for every snapshot that holds this file."""
+        found = json.loads(self._run("find", re.sub(r"([\\*?\[\]])", r"\\\1", path)) or "[]") or []
+        return {s["snapshot"]: {"size": m.get("size", 0), "mtime": datetime.datetime.fromisoformat(m["mtime"]).timestamp()}
+                for s in found for m in s["matches"] if m["path"] == path and m["type"] == "file"}
 
     def open_file(self, snapshot, path):
         """Popen whose stdout is the decrypted file. The caller must check its exit code."""
