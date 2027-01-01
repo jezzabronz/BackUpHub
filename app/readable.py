@@ -1,4 +1,5 @@
 """Readable storage, kept on the server: dated folders of normal files. Unchanged files are hard links."""
+import collections
 import datetime
 import errno
 import os
@@ -9,6 +10,8 @@ import stat
 import subprocess
 import tempfile
 import time
+
+from . import leaveout, squeeze
 
 STAMP = "%Y-%m-%d_%H%M%S"
 NAME = re.compile(r"\d{4}-\d\d-\d\d_\d{6}")
@@ -102,6 +105,7 @@ class Readable:
         A failed run never looks like a snapshot, and leaves nothing behind.
         """
         os.makedirs(self.root, exist_ok=True)
+        squeeze.compress(self.root)
         name = (now or datetime.datetime.now()).strftime(STAMP)
         final = os.path.join(self.root, name)
         if os.path.exists(final):
@@ -300,6 +304,74 @@ class Readable:
             shutil.rmtree(doomed, ignore_errors=True)
             os.rename(full, doomed)
             shutil.rmtree(doomed)
+
+    def leave_out(self, patterns, go=False, on_progress=lambda text: None):
+        """Finds what these patterns match in every backup and in the trash can, and with go deletes it for good."""
+        match, links, items, bytes_by_item, backups = leaveout.matcher(patterns), {}, {}, collections.Counter(), 0
+        tops = [(n, os.path.join(self.root, n)) for n in self.snapshots()] + [(IN_TRASH + d, os.path.join(self.root, TRASH, d)) for d in self._trash_dates()]
+
+        def take(path, item):
+            s = os.lstat(path)
+            left, _, _ = links.get(s.st_ino, (s.st_nlink, 0, ""))
+            links[s.st_ino] = (left - 1, s.st_blocks * 512, item)
+            if go:
+                os.unlink(path)
+
+        for n, (shown, top) in enumerate(tops, 1):
+            on_progress(f"{'Cleaning' if go else 'Looking in'} {n} of {len(tops)}")
+            found, folders = False, [""]
+            while folders:
+                here = folders.pop()
+                with os.scandir(top + here) as it:
+                    entries = list(it)
+                before = os.stat(top + here) if go else None
+                changed = False
+                for e in entries:
+                    path, folder = f"{here}/{e.name}", e.is_dir(follow_symlinks=False)
+                    if not match(path, folder):
+                        if folder:
+                            folders.append(path)
+                        continue
+                    found = changed = True
+                    items[path] = items.get(path, 0) + 1
+                    if folder:
+                        for d, _, files in os.walk(e.path):
+                            for f in files:
+                                take(os.path.join(d, f), path)
+                        if go:
+                            # Links to folders are not followed, so nothing outside the backup can be reached.
+                            shutil.rmtree(e.path)
+                    else:
+                        take(e.path, path)
+                if changed and go:
+                    os.utime(top + here, ns=(before.st_atime_ns, before.st_mtime_ns))
+            backups += found
+        for left, size, item in links.values():
+            if left <= 0:  # no other name for it is kept anywhere
+                bytes_by_item[item] += size
+        return {"backups": backups, "bytes": sum(bytes_by_item.values()), "total": len(items),
+                "items": [{"path": p.encode("utf-8", "replace").decode(), "bytes": bytes_by_item[p]} for p in sorted(items, key=lambda p: (-bytes_by_item[p], p))[:200]]}
+
+    def squeeze(self, stop=lambda: False):
+        """Shares identical data on a disk that can. Each backup is only looked at once."""
+        names, mark = self.snapshots(), os.path.join(self.root, ".shared")
+        done = ""
+        if os.path.exists(mark):
+            with open(mark) as f:
+                done = f.read().strip()
+        if not names or names[-1] <= done or not squeeze.able(os.path.dirname(self.root)):
+            return False
+        for i, name in enumerate(names):
+            if name <= done:
+                continue
+            if squeeze.twins(self.path(name), self.path(names[i - 1]) if i else None, stop) is None:
+                return False
+            if stop():
+                return True
+            with open(mark + ".new", "w") as f:
+                f.write(name)
+            os.replace(mark + ".new", mark)
+        return True
 
     def versions(self, path):
         """{snapshot: {size, mtime}} for every snapshot that holds this file."""

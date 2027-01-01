@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from . import copies, monitor, places, thin, tunnel
 from .browser import Browser, guarded
+from .compact import END, PREFIX, Compact
 from .core import DB, restart
 from .encrypted import Restic, ResticError
 from .remote import RemoteReadable
@@ -46,7 +47,7 @@ class PairCode(BaseModel):
 
 class Job(BaseModel):
     name: str = Field(min_length=1, max_length=60)
-    kind: Literal["encrypted", "readable", "copies"]
+    kind: Literal["encrypted", "compact", "readable", "copies"]
     paths: list[str] = []  # not used by copies, which are of the server on this machine
     excludes: list[str] = []
     schedule: Schedule = Schedule()
@@ -87,6 +88,20 @@ def build(data, require, port, web_cert_path):
             raise HTTPException(409, "Pair with a server first")
         return Restic(f"rest:https://{s['id']}:{s['password']}@{s['host']}:{s['store_port']}/{s['id']}/",
                       db.get("key"), cert, os.path.join(data, "cache"), proxy=route.url())
+
+    def compact(uid):
+        s = db.get("server")
+        if not s:
+            raise HTTPException(409, "Pair with a server first")
+        return Compact(f"rest:https://{s['id']}{END}:{s['password']}@{s['host']}:{s['store_port']}/{s['id']}{END}/", uid, cacert=cert,
+                       cache_dir=os.path.join(data, "cache"), proxy=route.url())
+
+    def compact_ready():
+        """The server makes the storage the first time."""
+        with on_server() as c:
+            r = c.post("/api/agent/compact", timeout=120)
+        if r.status_code != 200:
+            raise ResticError("The server needs the newest BackUpHub version for compact backups" if r.status_code in (404, 405) else r.json().get("detail", "The server refused"))
 
     def on_server(**options):
         """An HTTP client for the server, signed in as this machine."""
@@ -141,6 +156,8 @@ def build(data, require, port, web_cert_path):
     def engine(j):
         if j["kind"] == "encrypted":
             return restic()
+        if j["kind"] == "compact":
+            return compact(j["uid"])
         if j["kind"] == "readable":
             return RemoteReadable(on_server, j["uid"])
         raise HTTPException(400, "This job kept its copies on this machine, which is no longer offered. Delete it and add a new one")
@@ -171,9 +188,11 @@ def build(data, require, port, web_cert_path):
         s = db.get("server")
         if not s:
             return
+        # The patterns are only for the server to suggest when someone there cleans up old backups.
+        more = {r["id"]: {"uid": r["uid"], "excludes": json.loads(r["excludes"])} for r in db.q("SELECT id, uid, excludes FROM jobs")}
         try:
             with on_server() as c:
-                r = c.post("/api/agent/report", json={"jobs": all_jobs()}, timeout=10)
+                r = c.post("/api/agent/report", json={"jobs": [{**j, **more[j["id"]]} for j in all_jobs() if j["id"] in more]}, timeout=10)
             if r.status_code == 401:
                 contact.update(error="the server no longer accepts this machine", ok_at=0)
                 return
@@ -241,7 +260,7 @@ def build(data, require, port, web_cert_path):
         snapshot, message = None, ""
 
         def on_progress(p):
-            if j["kind"] == "encrypted":
+            if j["kind"] in ("encrypted", "compact"):
                 check_quota()
             total, done = p["bytes_total"], p["bytes_done"]
             # Between files there is nothing current, so keep showing the last one.
@@ -263,7 +282,7 @@ def build(data, require, port, web_cert_path):
                 if contact["error"] and route.needed():
                     stopping.wait(4)  # Tailscale may be starting, or the server may have moved
                     check_in()
-            if j["kind"] == "encrypted":
+            if j["kind"] in ("encrypted", "compact"):
                 check_quota()
                 for wait in (6, 0):  # it may only be starting
                     if (contact["reply"] or {}).get("store_running", True):
@@ -272,7 +291,11 @@ def build(data, require, port, web_cert_path):
                         raise ResticError("The storage service on the backup server is not running. Its backup disk may be missing")
                     stopping.wait(wait)
                     check_in()
-                summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"], skip=skip)
+                if j["kind"] == "compact":
+                    compact_ready()
+                    summary, warnings = engine(j).save(j["name"], browser.root, paths, j["excludes"], on_progress, skip)
+                else:
+                    summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"], skip=skip, root=browser.root)
                 snapshot = summary["snapshot_id"]
             elif j["kind"] == "copies":
                 warnings = send_copies(run)
@@ -343,7 +366,7 @@ def build(data, require, port, web_cert_path):
     @ui.get("/client")
     def overview():
         s, now = db.get("server"), status()
-        return {"has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
+        return {"has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "can_compact": bool((contact["reply"] or {}).get("compact")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
@@ -543,11 +566,13 @@ def build(data, require, port, web_cert_path):
     @ui.get("/client/readable")
     def readable_backups():
         """Every readable backup the server holds for this machine, including those of deleted jobs."""
-        return guarded(RemoteReadable(on_server)._json, "")
+        return [{**b, "compact": False} for b in guarded(RemoteReadable(on_server)._json, "")] + [{**b, "id": PREFIX + b["id"], "compact": True} for b in ask_server("/api/agent/compact")]
 
     def engine_for(src):
         if src == "remote":
             return restic()
+        if re.fullmatch(rf"readable\.{PREFIX}[0-9a-f]{{8}}", src):
+            return compact(src.partition(PREFIX)[2])
         if re.fullmatch(r"readable\.[0-9a-f]{8}", src):
             return RemoteReadable(on_server, src.partition(".")[2])
         if not src.isdecimal():
@@ -560,6 +585,10 @@ def build(data, require, port, web_cert_path):
         if not src.isdecimal():
             return engine_for(src).listing()
         j = job_row(int(src))
+        if j["kind"] == "compact":
+            how = {r["snapshot"]: r["status"] for r in db.q("SELECT snapshot, status FROM runs WHERE job=? AND snapshot IS NOT NULL", j["id"])}
+            return [{**n, "name": j["name"], "paths": j["paths"], "status": how.get(n["id"], "ok")} for n in engine(j).listing()] if how or any(
+                b["id"] == PREFIX + j["uid"] for b in readable_backups()) else []
         if j["kind"] == "readable":
             return [{**n, "name": j["name"]} for n in engine(j).listing()] if any(
                 b["id"] == j["uid"] for b in readable_backups()) else []

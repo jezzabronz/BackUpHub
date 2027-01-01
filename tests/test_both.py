@@ -58,7 +58,7 @@ class Both(BaseTestCase):
         copy = self.ok(mc.post("/client/jobs", json={"name": "copy", "kind": "copies"}))["id"]
         r = self.run_on(mc, copy)
         self.assertEqual((r["status"], "no backups to copy" in r["message"]), ("failed", True), r)
-        for kind in ("readable", "encrypted"):
+        for kind in ("readable", "encrypted", "compact"):
             self.assertEqual(self.run_on(pc, self.ok(pc.post("/client/jobs", json={"name": kind, "kind": kind, "paths": ["/docs"]}))["id"])["status"], "ok")
         for text in ("two", "three"):
             with open(f"{self.t}/host/docs/v.txt", "w") as f:
@@ -69,7 +69,7 @@ class Both(BaseTestCase):
             self.assertEqual(r["status"], "ok", r)
         # Only the newest was sent each time, so the far server has its own two dates and can show both versions.
         kept = {b["name"]: b["id"] for b in self.ok(mc.get("/client/readable"))}
-        self.assertEqual(sorted(kept), ["m - encrypted (server copy)", "m - readable (server copy)"])
+        self.assertEqual(sorted(kept), ["m - compact (server copy)", "m - encrypted (server copy)", "m - readable (server copy)"])
         src = f"/client/sources/readable.{kept['m - readable (server copy)']}"
         snaps = self.ok(mc.get(f"{src}/snapshots"))
         self.assertEqual(len(snaps), 2)
@@ -80,6 +80,9 @@ class Both(BaseTestCase):
         far = [os.path.join(top, a, b) for a in os.listdir(top) for b in os.listdir(os.path.join(top, a)) if b.startswith("m - encrypted")][0]
         newest = sorted(n for n in os.listdir(far) if n[0] == "2")[-1]
         self.assertEqual(len(Restic(f"{far}/{newest}", key).snapshots()), 1)
+        far = far.replace("m - encrypted", "m - compact").rsplit("-", 1)[0] + "-" + kept["m - compact (server copy)"]
+        newest = sorted(n for n in os.listdir(far) if n[0] == "2")[-1]
+        self.assertEqual(len(Restic(f"{far}/{newest}", None).snapshots()), 1)
         # Nothing at the far end counts as its own, so copying back would send nothing round in circles.
         from app import copies
         self.assertEqual(copies.parts(f"{self.t}/storage", f"{self.t}/server"), [])

@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import history, view
+from .compact import merge_trash
 from .encrypted import ResticError
 from .readable import ReadableError
 
@@ -54,7 +55,7 @@ class Browser:
         self.root = os.environ.get("HUB_HOST_ROOT", "/host").rstrip("/")
         self.targets_root = os.environ.get("HUB_TARGETS", "/targets")
         self.restores, self.lock = [], threading.Lock()
-        self.differ = history.Differ()
+        self.differ, self.binned = history.Differ(), {}
 
     def inside(self, path):
         """Turn a path as seen on the backed-up machine into the stored path."""
@@ -126,7 +127,10 @@ class Browser:
             if hasattr(e, "trash"):
                 found = guarded(e.trash, path)
             else:
-                found = history.trash_folder(guarded(self.differ.deleted, e, src, guarded(snapshots_for, src), self.outside), path)
+                gone = guarded(self.differ.deleted, e, src, guarded(snapshots_for, src), self.outside if e.prefixed else str)
+                if hasattr(e, "binned"):
+                    gone = guarded(merge_trash, gone, e, self.binned)
+                found = history.trash_folder(gone, path)
             return [{**n, "view": n["type"] == "file" and view.kind(n["name"])} for n in found]
 
         @r.get(prefix + "/versions")

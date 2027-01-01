@@ -11,10 +11,11 @@ one() {
   if [ $code = 0 ]; then echo "ok    $((SECONDS-t0))s  $1"; else echo "FAIL  $1 (exit $code)"; cat "$LOGS/$1"; exit 1; fi
 }
 export -f one
-tests=$(awk 'FNR==1{m=FILENAME; sub(/.*\//,"",m); sub(/\.py$/,"",m)} /^class .*TestCase/{c=$2; sub(/\(.*/,"",c)} /^    def test_/{t=$2; sub(/\(.*/,"",t); print "tests." m "." c "." t}' tests/test_*.py)
+only=${1:-.}
+tests=$(awk 'FNR==1{m=FILENAME; sub(/.*\//,"",m); sub(/\.py$/,"",m)} /^class .*TestCase/{c=$2; sub(/\(.*/,"",c)} /^    def test_/{t=$2; sub(/\(.*/,"",t); print "tests." m "." c "." t}' tests/test_*.py | grep -E -- "$only")
 [ -n "$tests" ] || { echo "no tests found"; exit 1; }
 # Slowest first, so one long test does not run alone at the end.
-tests=$(grep -E "untrusted|delete|e2e|incremental$" <<<"$tests"; grep -vE "untrusted|delete|e2e|incremental$" <<<"$tests")
+tests=$(grep -E "untrusted|delete|e2e|test_compact|incremental$" <<<"$tests"; grep -vE "untrusted|delete|e2e|test_compact|incremental$" <<<"$tests")
 echo "$(wc -l <<<"$tests") tests"
 xargs -P 6 -I{} bash -c 'one {}' <<<"$tests" || { echo "SOME TESTS FAILED"; exit 1; }
 echo "ALL PASSED"

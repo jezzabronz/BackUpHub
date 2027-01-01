@@ -16,12 +16,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import certs, convert, monitor, thin, tunnel, usage
+from . import certs, compact, convert, leaveout, monitor, thin, tunnel, usage
 from .tailnet import Tailnet
 from .browser import Browser, chunks, guarded
 from .core import DB, GUIDED, digest, restart
 from .encrypted import Restic
-from .readable import IN_TRASH, Readable
+from .readable import IN_TRASH, STAMP, Readable, ReadableError
 from .retention import Keep, expired, old_snapshots
 from .storage import Place, StorageError
 
@@ -29,7 +29,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS invites(secret TEXT PRIMARY KEY, name TEXT, expires REAL, client TEXT);
 CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, name TEXT, pw_sha1 TEXT, token TEXT,
   created REAL, last_seen REAL, last_status TEXT, revoked INTEGER DEFAULT 0);
-""" + usage.SCHEMA
+""" + usage.SCHEMA + compact.SCHEMA
 
 
 class Address(BaseModel):
@@ -62,8 +62,15 @@ class Pair(BaseModel):
     secret: str = Field(max_length=100)
 
 
+class LeaveOut(BaseModel):
+    patterns: list[str] = Field(max_length=500)
+    go: bool = False
+
+
 class JobStatus(BaseModel):
     id: int
+    uid: str = Field(default="", max_length=20)
+    excludes: list[str] = Field(default=[], max_length=1000)
     name: str = Field(max_length=100)
     kind: str = Field(max_length=20)
     status: str = Field(max_length=20)
@@ -107,9 +114,11 @@ class Store:
                 return
             # Written fresh each time, and restarted, so a revoked client is cut off at once.
             with os.fdopen(os.open(self.users, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-                for c in self.db.q("SELECT id, pw_sha1 FROM clients WHERE revoked=0"):
+                for c in self.db.q("SELECT id, pw_sha1, encrypted_only FROM clients WHERE revoked=0"):
                     if c["id"] not in self.blocked:
-                        f.write(f"{c['id']}:{{SHA}}{c['pw_sha1']}\n")
+                        # Each name only reaches the folder of the same name.
+                        for end in [""] if c["encrypted_only"] else ["", compact.END]:
+                            f.write(f"{c['id']}{end}:{{SHA}}{c['pw_sha1']}\n")
             self.proc = subprocess.Popen([
                 "rest-server", "--path", self.storage, "--listen", f":{self.port}", "--append-only",
                 "--private-repos", "--htpasswd-file", self.users,
@@ -203,6 +212,7 @@ def build(data, require, port, web_cert):
 
     def tidy(cid):
         keep = keep_for(cid)
+        tidy_compact(cid, keep)
         for uid, _, folder in readable_jobs(cid):
             if (cid, uid) in converting:
                 continue
@@ -213,6 +223,32 @@ def build(data, require, port, web_cert):
                 Readable(folder).remove([*backups, *trash])
                 if backups or trash:
                     print(f"Removed {len(backups)} old backups and {len(trash)} dates from the trash can in {folder}", flush=True)
+            if not reading.get((cid, uid)):
+                Readable(folder).squeeze(space.closing.is_set)
+
+    shelf, shelf_busy = compact.Shelf(db, storage), threading.Lock()
+
+    def jobs_of(cid):
+        """What the client last said about its jobs."""
+        return [j for r in db.q("SELECT last_status FROM clients WHERE id=?", cid) for j in json.loads(r["last_status"] or "[]")]
+
+    def sending_compact(cid):
+        """Whether the client said so lately. One that died half-way through a backup must not look busy for ever."""
+        seen = db.q("SELECT last_seen FROM clients WHERE id=?", cid)
+        return bool(seen) and time.time() - (seen[0]["last_seen"] or 0) < 300 and any(j["kind"] == "compact" and j["status"] == "running" for j in jobs_of(cid))
+
+    def tidy_compact(cid, keep):
+        # Deleting needs the storage to itself, so it waits for a time when nothing uses it.
+        if (sending_compact(cid) or any(r["status"] == "running" for r in browser.restores)
+                or not shelf_busy.acquire(blocking=False)):
+            return
+        try:
+            if n := shelf.tidy(cid, keep):
+                print(f"Removed {n} old compact backups of {cid}", flush=True)
+        except Exception as e:  # must not hold up the other storage
+            print(f"Could not tidy the compact backups of {cid}: {e}", flush=True)
+        finally:
+            shelf_busy.release()
 
     def hourly():
         deleting.sweep()
@@ -221,7 +257,7 @@ def build(data, require, port, web_cert):
             if copy and c["id"] not in deleting.open and time.time() - made > thin.SAFE_DAYS * 86400:
                 shutil.rmtree(copy)
 
-    space = usage.Usage(db, storage, readable_jobs, enforce, tidy)
+    space = usage.Usage(db, storage, readable_jobs, enforce, tidy, shelf)
     space.ready, space.hourly = place.ok, hourly
     space.start()
     tailnet = Tailnet(data, "server")
@@ -242,6 +278,10 @@ def build(data, require, port, web_cert):
     def engine_for(src):
         """The recovery key is only ever held in memory, for the browser that gave it, until it leaves the page or 30 minutes pass without use."""
         cid, _, uid = src.partition(".")
+        if uid.startswith(compact.PREFIX):
+            if uid.removeprefix(compact.PREFIX) not in {j["uid"] for j in shelf.jobs(cid)}:
+                raise HTTPException(404, "There are no backups here yet")
+            return shelf.job(cid, uid.removeprefix(compact.PREFIX))
         if uid:
             return readable(cid, uid)
         for k, v in list(unlocked.items()):
@@ -268,6 +308,9 @@ def build(data, require, port, web_cert):
             if re.fullmatch(r"c[0-9a-f]{12}", name) and os.path.isfile(os.path.join(storage, name, "config")):
                 db.q("INSERT OR IGNORE INTO clients(id,name,pw_sha1,token,created,revoked) VALUES(?,?,'','',?,1)",
                      name, f"Found on disk ({name})", time.time())
+        for cid in shelf.clients() if place.ok() else []:
+            if db.q("INSERT OR IGNORE INTO clients(id,name,pw_sha1,token,created,revoked) VALUES(?,?,'','',?,1) RETURNING id", cid, f"Found on disk ({cid})", time.time()):
+                space.request(cid)
         for cid, name, _ in folders(readable_root, "c[0-9a-f]{12}"):
             db.q("INSERT OR IGNORE INTO clients(id,name,pw_sha1,token,created,revoked) VALUES(?,?,'','',?,1)",
                  cid, f"{name}, found on disk", time.time())
@@ -309,7 +352,8 @@ def build(data, require, port, web_cert):
         return {"address": db.get("address"), "store_running": store.running(), "disk_total": d["total"], "disk_free": d["free"],
                 "storage": {"chosen": bool(place.saved), "name": place.shown(storage) if place.saved else None, "problem": place.problem()}, "undo_days": thin.SAFE_DAYS,
                 "clients": [{**c, "undo": thin.safety_copy(storage, c["id"])[1], "used": space.used(c["id"]), "parts": space.parts(c["id"]), "encrypted": os.path.isfile(os.path.join(storage, c["id"], "config")),
-                             "readable": [{"id": i, "name": n} for i, n, _ in readable_jobs(c["id"])]}
+                             "readable": [{"id": i, "name": n, "compact": False} for i, n, _ in readable_jobs(c["id"])]
+                             + [{"id": compact.PREFIX + j["uid"], "name": j["name"], "compact": True} for j in shelf.jobs(c["id"])]}
                             for c in db.q("SELECT id,name,created,last_seen,last_status,revoked,quota,encrypted_only FROM clients ORDER BY name")]}
 
     @ui.get("/server/clients/{cid}/keep")
@@ -326,7 +370,110 @@ def build(data, require, port, web_cert):
             Readable(folder).collect_trash() if (cid, uid) not in converting else None
             backups, trash = removable(folder, body)
             out.append({"name": name, "total": len(Readable(folder).snapshots()), "backups": backups, "trash": len(trash)})
+        if shelf.exists(cid):
+            out += [{"name": j["name"], "total": j["total"], "backups": [j["times"][b].strftime(STAMP) for b in j["backups"]], "trash": len(j["trash"])}
+                    for j in guarded(shelf.old, cid, body)]
         return out
+
+    tasks, looked = {}, {}
+
+    def task(src, title, work):
+        """Runs work(say) in the background. Its progress and result are shown on the page."""
+        cid, _, uid = src.partition(".")
+        if any(t["status"] == "running" for t in tasks.values()):
+            raise HTTPException(409, "Something else is still being worked on. Try again when it is done")
+        client_row(cid)
+        ready()
+        bare = uid.removeprefix(compact.PREFIX)
+        if (bare != uid and sending_compact(cid)) or ((lock := receiving.get((cid, bare))) and lock.locked()) or reading.get((cid, bare)):
+            raise HTTPException(409, "This job is in use right now. Try again when it is done")
+        t = tasks[src] = {"src": src, "title": title, "status": "running", "message": "Getting ready", "result": None, "started": time.time()}
+        converting.add((cid, bare))
+
+        def run():
+            try:
+                with shelf_busy:
+                    t["result"] = work(lambda text: t.update(message=text))
+                t.update(status="ok", message="")
+            except Exception as e:
+                t.update(status="failed", message=str(getattr(e, "detail", None) or e or type(e).__name__)[:2000])
+            finally:
+                converting.discard((cid, bare))
+                space.request(cid)
+        threading.Thread(target=run, daemon=True).start()
+        return {"ok": True}
+
+    def folder_of(cid, uid):
+        """(name, folder) of a job kept in normal folders"""
+        found = [(n, f) for i, n, f in readable_jobs(cid) if i == uid]
+        if not found:
+            raise HTTPException(404, "There are no normal folders for this job")
+        return found[0]
+
+    @ui.get("/server/tasks")
+    def show_tasks():
+        return list(tasks.values())
+
+    @ui.post("/server/sources/{src}/leave-out")
+    def leave_out(src: str, body: LeaveOut):
+        """Deletes what these patterns match from every backup of one job. Only after someone has seen what that is."""
+        try:
+            patterns = leaveout.check(body.patterns)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        cid, _, uid = src.partition(".")
+        engine = engine_for(src) if uid else None
+        if engine is None:
+            raise HTTPException(400, "The server cannot open encrypted backups by itself")
+        if body.go and looked.get(src) != patterns:
+            raise HTTPException(409, "Look at what would be deleted first")
+
+        def work(say):
+            if isinstance(engine, compact.Compact):
+                result = shelf.leave_out(cid, engine.uid, patterns, body.go, say)
+            else:
+                engine.collect_trash()
+                result = engine.leave_out(patterns, body.go, say)
+                if body.go:
+                    db.q("DELETE FROM sizes WHERE client=? AND job=?", cid, uid)
+            looked.pop(src, None)
+            if not body.go:
+                looked[src] = patterns
+            return {**result, "deleted": body.go}
+        return task(src, "Deleting files from old backups" if body.go else "Looking for files in old backups", work)
+
+    @ui.post("/server/sources/{src}/to-compact")
+    def to_compact(src: str):
+        cid, _, uid = src.partition(".")
+        name, folder = folder_of(cid, uid)
+        if client_row(cid)["encrypted_only"]:
+            raise HTTPException(409, ENCRYPTED_ONLY)
+
+        def work(say):
+            store = Readable(folder)
+            store.collect_trash()
+            return {"copied": shelf.convert(cid, uid, name, store, say)}
+        return task(src, "Copying normal folders to compact storage", work)
+
+    @ui.post("/server/sources/{src}/delete-folders")
+    def delete_folders(src: str):
+        """Only once every backup in them has a compact copy, and the job no longer adds to them."""
+        cid, _, uid = src.partition(".")
+        _, folder = folder_of(cid, uid)
+        if any(j.get("uid") == uid and j["kind"] == "readable" for j in jobs_of(cid)):
+            raise HTTPException(409, "This job still saves to these folders. Change its storage to Compact on the client first")
+
+        def work(say):
+            if left := shelf.missing(cid, uid, Readable(folder)):
+                raise ReadableError(f"{len(left)} of these backups have no compact copy yet. Nothing was deleted")
+            say("Checking the compact copies")
+            shelf.job(cid, uid)._run("check")
+            say("Deleting the folders")
+            doomed = os.path.join(storage, f".deleting-{uid}")
+            os.rename(folder, doomed)  # so that a half-deleted job never looks like a whole one
+            shutil.rmtree(doomed)
+            return {"deleted_folders": True}
+        return task(src, "Deleting the old normal folders", work)
 
     @ui.put("/server/clients/{cid}/keep")
     def set_keep(cid: str, body: Keep):
@@ -379,7 +526,10 @@ def build(data, require, port, web_cert):
     def set_quota(cid: str, body: Limits):
         client_row(cid)
         if body.encrypted_only is not None:
+            changed = bool(client_row(cid)["encrypted_only"]) != body.encrypted_only
             db.q("UPDATE clients SET encrypted_only=? WHERE id=?", body.encrypted_only, cid)
+            if changed:
+                store.restart()
         db.q("UPDATE clients SET quota=?, quota_base=? WHERE id=?", body.quota, space.used(cid) or 0, cid)
         enforce()
         return {"ok": True}
@@ -545,6 +695,19 @@ def build(data, require, port, web_cert):
     def readable_tar(uid: str, snap: str, path: str, request: Request):
         return StreamingResponse(held((agent(request)["id"], uid), guarded(readable(agent(request)["id"], uid).open_archive, snap, path)), media_type="application/octet-stream")
 
+    @public.get("/compact")
+    def compact_list(request: Request):
+        return [{"id": j["uid"], "name": j["name"]} for j in shelf.jobs(agent(request)["id"])]
+
+    @public.post("/compact")
+    def compact_ready(request: Request):
+        """Before a compact backup, the client makes sure that there is somewhere to send it."""
+        client = agent(request)
+        if client["encrypted_only"]:
+            raise HTTPException(403, ENCRYPTED_ONLY)
+        guarded(shelf.ready, client["id"])
+        return {"ok": True}
+
     @public.get("/usage")
     def own_usage(request: Request):
         return space.history(agent(request)["id"])
@@ -596,12 +759,12 @@ def build(data, require, port, web_cert):
             raise HTTPException(401, "Unknown client")
         cid = rows[0]["id"]
         # Encrypted data arrives without passing through here, so measure it while a job runs and once it ends.
-        runs = [(j.id, j.last_run) for j in body.jobs if j.kind == "encrypted"]
-        if measured.get(cid) != runs or any(j.kind == "encrypted" and j.status == "running" for j in body.jobs):
+        runs = [(j.id, j.last_run) for j in body.jobs if j.kind in ("encrypted", "compact")]
+        if measured.get(cid) != runs or any(j.kind in ("encrypted", "compact") and j.status == "running" for j in body.jobs):
             measured[cid] = runs
             space.request(cid)
         return {"storage": space.storage_for(cid) or monitor.disk(storage, db.get("storage_warn")), "used": space.used(cid),
-                "tail": tailnet.address, "store_running": store.running(), "encrypted_only": bool(rows[0]["encrypted_only"])}
+                "tail": tailnet.address, "store_running": store.running(), "encrypted_only": bool(rows[0]["encrypted_only"]), "compact": True}
 
     started = time.time()
 
@@ -617,7 +780,7 @@ def build(data, require, port, web_cert):
             # After a restart, give clients time to check in before calling them missing.
             seen = max(c["last_seen"] or c["created"], started)
             connected = time.time() - seen <= monitor.CONTACT_GRACE
-            jobs = json.loads(c["last_status"] or "[]")
+            jobs = [{k: v for k, v in j.items() if k not in ("uid", "excludes")} for j in json.loads(c["last_status"] or "[]")]
             if not connected:
                 problems.append(f"{c['name']} has stopped checking in")
             problems += monitor.job_problems(jobs, c["name"])
