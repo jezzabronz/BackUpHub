@@ -126,6 +126,9 @@ def auth_router(db, data, role):
     def require(request: Request):
         if not signed_in(request):
             raise HTTPException(401, "Please sign in")
+        request.state.session = digest(session(request))
+
+    require.signed_out = []  # called with the session that has just ended
 
     @r.get("/state")
     def get_state(request: Request):
@@ -163,7 +166,10 @@ def auth_router(db, data, role):
 
     @r.post("/logout", dependencies=[Depends(require)])
     def logout(request: Request, response: Response):
-        db.q("DELETE FROM sessions WHERE id=?", digest(session(request)))
+        ended = digest(session(request))
+        db.q("DELETE FROM sessions WHERE id=?", ended)
+        for tell in require.signed_out:
+            tell(ended)
         response.delete_cookie(COOKIE)
         response.delete_cookie("sid")
         return {"ok": True}

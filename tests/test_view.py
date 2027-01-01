@@ -12,7 +12,9 @@ class View(unittest.TestCase):
         for name in ("p.html", "p.HTM", "d.svg", "x.js", "x.xml", "README"):
             kind, extra = view.headers(name)
             self.assertTrue(extra["Content-Security-Policy"].startswith("sandbox;"), name)
+            self.assertIn("frame-ancestors 'self'", extra["Content-Security-Policy"])
             self.assertNotIn("allow-", extra["Content-Security-Policy"])
+        self.assertIn("frame-ancestors 'self'", view.headers("x.pdf")[1]["Content-Security-Policy"])
         self.assertEqual({view.headers(n)[0] for n in ("x.js", "x.xml", "x.css", "README")}, {"text/plain; charset=utf-8"})
 
     def test_text(self):

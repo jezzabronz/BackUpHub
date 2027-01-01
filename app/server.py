@@ -1,6 +1,7 @@
 """Server role: approves clients and stores their backups."""
 import asyncio
 import base64
+import contextvars
 import hashlib
 import json
 import os
@@ -157,7 +158,12 @@ def build(data, require, port, web_cert):
     store = Store(db, data, place, store_port)
     store.restart()
     threading.Thread(target=store.watch, daemon=True).start()
-    ui, public = APIRouter(prefix="/api", dependencies=[Depends(require)]), APIRouter(prefix="/api/agent")
+    caller = contextvars.ContextVar("caller")
+
+    async def remember(request: Request):  # async, or the endpoint would not see the value
+        caller.set(request.state.session)
+
+    ui, public = APIRouter(prefix="/api", dependencies=[Depends(require), Depends(remember)]), APIRouter(prefix="/api/agent")
 
     deleting = thin.Sessions(storage)
 
@@ -234,17 +240,25 @@ def build(data, require, port, web_cert):
         return os.path.join(top, f"{safe(name, 'backup')}-{uid}")
 
     def engine_for(src):
-        """The recovery key is only ever held in memory, for 30 minutes after its last use."""
+        """The recovery key is only ever held in memory, for the browser that gave it, until it leaves the page or 30 minutes pass without use."""
         cid, _, uid = src.partition(".")
         if uid:
             return readable(cid, uid)
-        for k in [k for k, v in unlocked.items() if v[1] < time.time()]:
-            unlocked.pop(k, None)
-        if cid not in unlocked:
+        for k, v in list(unlocked.items()):
+            if v[1] < time.time():
+                unlocked.pop(k, None)
+        mine = (caller.get(), cid)
+        found = unlocked.get(mine)
+        if not found:
             raise HTTPException(423, "Enter the recovery key to open these backups")
-        repo = unlocked[cid][0]
-        unlocked[cid] = (repo, time.time() + 1800)
-        return repo
+        unlocked[mine] = (found[0], time.time() + 1800)
+        return found[0]
+
+    def lock_all(session):
+        for k in list(unlocked):
+            if k[0] == session:
+                unlocked.pop(k, None)
+    require.signed_out.append(lock_all)
 
     browser.attach(ui, "/server/sources/{src}", engine_for, lambda src: engine_for(src).listing(*([] if "." in src else [browser.outside])))
 
@@ -269,12 +283,12 @@ def build(data, require, port, web_cert):
         client_row(cid)
         repo = Restic(os.path.join(storage, cid), body.recovery_key.strip())
         guarded(repo.check_connection)
-        unlocked[cid] = (repo, time.time() + 1800)
+        unlocked[caller.get(), cid] = (repo, time.time() + 1800)
         return {"ok": True}
 
-    @ui.post("/server/sources/{cid}/lock")
-    def lock(cid: str):
-        unlocked.pop(cid, None)
+    @ui.post("/server/lock")
+    def lock():
+        lock_all(caller.get())
         return {"ok": True}
 
     @ui.post("/server/sources/{cid}/delete")

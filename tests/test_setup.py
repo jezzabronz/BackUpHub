@@ -170,7 +170,9 @@ class Setup(BaseTestCase):
         jobs = [self.ok(c.post("/client/jobs", json={"name": k, "kind": k, "paths": ["/docs"]}))["id"] for k in ("readable", "encrypted")]
         for j in jobs:
             self.assertEqual(self.run_on(c, j)["status"], "ok")
-        used = self.until(lambda: self.ok(s.get("/server"))["clients"][0]["used"], bool)
+        self.until(lambda: self.ok(s.get("/server"))["clients"][0]["used"], bool)
+        time.sleep(2)  # the second backup is measured as well
+        used = self.ok(s.get("/server"))["clients"][0]["used"]
         os.rename(f"{self.t}/s-storage", f"{self.t}/unplugged")
         os.makedirs(f"{self.t}/s-storage")
         self.until(lambda: self.ok(s.get("/server"))["store_running"], lambda r: not r)

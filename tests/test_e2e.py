@@ -353,7 +353,19 @@ class E2E(unittest.TestCase):
         z = self.s.get(f"{src}/{snap['id']}/download", params={"path": "/docs", "archive": "zip"})
         with zipfile.ZipFile(io.BytesIO(z.content)) as f:
             self.assertEqual([f.read(n) for n in f.namelist() if n.endswith("#1.txt")], [b"version one"])
-        self.ok(self.s.post(f"{src}/lock"))
+        # Another browser signed in to the same server has to enter the key itself, and cannot lock this one.
+        with httpx.Client(base_url=self.s.base_url, verify=False, timeout=40) as other:
+            self.ok(other.post("/login", json={"password": PW}))
+            self.assertEqual(other.get(f"{src}/snapshots").status_code, 423)
+            self.assertEqual(other.get(f"{src}/{snap['id']}/download", params={"path": "/docs", "archive": "zip"}).status_code, 423)
+            self.ok(other.post("/server/lock"))
+            self.ok(self.s.get(f"{src}/snapshots"))
+            self.ok(other.post(f"{src}/unlock", json={"recovery_key": self.key}))
+            self.ok(other.get(f"{src}/snapshots"))
+            self.ok(other.post("/logout"))
+            self.assertEqual(other.get(f"{src}/snapshots").status_code, 401)
+        self.ok(self.s.get(f"{src}/snapshots"))
+        self.ok(self.s.post("/server/lock"))
         self.assertEqual(self.s.get(f"{src}/snapshots").status_code, 423)
         # A brand new machine takes over, and the old one is cut off.
         code = self.ok(self.s.post(f"/server/clients/{cid}/replace"))["code"]
@@ -475,8 +487,10 @@ class E2E(unittest.TestCase):
         self.assertEqual(len(self.ok(self.c.get(f"/client/sources/{jobs[1]}/snapshots"))), 1)
         # Lifting it lets them run again straight away.
         self.ok(self.s.put(f"/server/clients/{cid}/quota", json={"quota": None}))
+        time.sleep(1.1)  # dated folders are named to the second
         for j in jobs:
-            self.assertEqual(self.run_job(j)["status"], "ok")
+            r = self.run_job(j)
+            self.assertEqual(r["status"], "ok", r)
         self.assertEqual(len(self.ok(self.c.get("/client/usage"))[0]), 2)
         self.assertGreater(sum(p["bytes"] for p in self.ok(self.c.get("/client/parts"))), 0)
         for private in ("usage", "parts"):

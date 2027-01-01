@@ -18,7 +18,8 @@ TEXT = set("""txt text log md markdown rst csv tsv json jsonl json5 geojson xml 
     sh bash zsh fish ps1 bat cmd py pyi js mjs cjs ts tsx jsx css scss sass less vue svelte php rb pl lua go rs java kt kts swift c h cc cpp hpp cs
     r sql graphql proto gradle cmake make mk dockerfile tf hcl nix diff patch tex bib srt vtt sub ics vcf eml rules list lock gitignore
     dockerignore editorconfig bak old orig""".split())
-SANDBOX = "sandbox; default-src 'none'; img-src data:; media-src data:; font-src data:; style-src 'unsafe-inline'"
+INSIDE = "default-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
+SANDBOX = "sandbox; frame-ancestors 'self'; default-src 'none'; img-src data:; media-src data:; font-src data:; style-src 'unsafe-inline'"
 
 
 def kind(name):
@@ -36,7 +37,8 @@ def headers(name):
     """(content type, extra headers)"""
     k, ext = kind(name), os.path.splitext(name.lstrip("."))[1][1:].lower()
     if k == "media":
-        return MEDIA[ext], {}
+        # The page shows a PDF inside itself, which is otherwise not allowed. The browser's PDF viewer does not work in a sandbox.
+        return MEDIA[ext], {"Content-Security-Policy": INSIDE} if ext == "pdf" else {}
     return (PAGES[ext] if k == "page" else "text/plain; charset=utf-8"), {"Content-Security-Policy": SANDBOX}
 
 
