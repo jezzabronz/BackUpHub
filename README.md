@@ -9,6 +9,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Schedules**, set per job in the browser.
 - **Live progress**: a progress bar and the file being backed up right now.
 - **Browse and restore from either machine**, as normal files. If the client dies, the server's page has a full recovery guide.
+- **Remote clients**: back up from another network through Tailscale, built in, with no router ports to open.
 - **Quotas and graphs**: give each client its own share of the disk, and see how it fills up over time.
 - **Phone alerts** for failed or overdue backups, lost connections and low storage.
 
@@ -17,7 +18,8 @@ Built on [restic](https://restic.net), its [REST server](https://github.com/rest
 > **Early software.** Test a restore before you rely on it. Not built yet:
 > - Removing old backups automatically. Watch your free space.
 > - Database and VM snapshots. Copying a running database or VM may not give a usable backup, so back up a dump or snapshot instead.
-> - A built-in VPN. Use it on a trusted LAN or your own VPN, and do not expose it to the internet.
+>
+> Do not open its ports to the internet. To reach a server on another network, use [Tailscale](#remote-clients).
 
 ## Contents
 
@@ -109,6 +111,31 @@ Both are encrypted on the way to the server. Encrypted is better for big files t
 
 Then add your bigger folders. The first backup copies everything, and later ones send only changes. A backup missed because the machine was off runs when it is back on.
 
+### Remote clients
+
+If a client and its server are on different networks, connect both to [Tailscale](https://tailscale.com). It is built in, so there is nothing else to install, and no router ports to open. Check that Tailscale's free plan suits your use.
+
+1. **Limit what clients can reach.** Do this once per Tailscale account, before connecting a client. In the access controls of the Tailscale console, add:
+
+   ```json
+   "tagOwners": {
+     "tag:backuphub-server": ["autogroup:admin"],
+     "tag:backuphub-client": ["autogroup:admin"]
+   },
+   "grants": [
+     {"src": ["tag:backuphub-client"], "dst": ["tag:backuphub-server"], "ip": ["tcp:8443", "tcp:8200"]}
+   ],
+   ```
+
+   A new account also has a rule that lets every device reach every other. In that rule, change the `src` from `"*"` to `"autogroup:member"`. Otherwise clients can reach all your devices.
+2. **Connect the server.** On Tailscale's [Keys page](https://console.tailscale.com/admin/settings/keys), generate an auth key with the tag `tag:backuphub-server`. Leave **Reusable** and **Ephemeral** off. Paste it into the server's page under **Remote access**.
+3. **Connect the client** the same way, with a new key that has the tag `tag:backuphub-client`.
+4. **Pair** as usual. Pairing codes made after step 2 work from anywhere.
+
+Clients that are already paired do not need to pair again. Connect both machines while they can still reach each other, and the client learns the server's Tailscale address by itself. It connects directly when it can, and through Tailscale when it cannot, so you can move the server to another place later.
+
+The server still needs an address under **Storage**, even if every client is remote.
+
 ### Quotas
 
 A quota limits how much of the server's disk one client may use. Set it when you add the client, or later with **Quota** beside its name on the server's page. Leave it blank for no limit.
@@ -171,6 +198,7 @@ You need the [Home Assistant app](https://companion.home-assistant.io) on your p
 | Client missing | The server has not heard from it for 10 minutes (add the server to get this) |
 | Storage low | The server's disk is 85% full. Change it on the server's page |
 | Quota nearly full, or full | 90% and 100% of the client's [quota](#quotas) |
+| Tailscale not connected | For 10 minutes, if this machine uses it. Also 14 days before its login ends, if its key had no tag |
 | Storage service stopped | It is restarted automatically. You hear about it if it stays down |
 | BackUpHub unreachable | Home Assistant could not read it 5 times in a row, about 5 minutes |
 
@@ -239,6 +267,7 @@ Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media
 | Lost the setup code | `docker compose logs` |
 | Forgot the web password | `docker compose down`, `sudo rm data/auth.db`, `docker compose up -d`, then use the new setup code from the log. Backups are not affected |
 | Pairing cannot reach the server | Check the saved address, and that a firewall allows ports 8443 and 8200 |
+| Tailscale says connected, but the server cannot be reached | Check the tags of both machines and the access rules under [Remote clients](#remote-clients) |
 | Port 8443 is already in use on the client | Change the first number in `ports`, such as `"8444:8443"`. For Home Assistant, set both numbers and add `HUB_PORT: "8444"` under `environment` |
 | Port 8443 is already in use on the server | Set both numbers to the new port and add `HUB_PORT` with it under `environment`, before pairing |
 | Schedule runs at the wrong hour | It uses the machine's own clock and time zone. The time is shown beside the schedule |
@@ -259,6 +288,7 @@ docker build -t backuphub:dev .
 tests/run.sh        # app tests, in parallel
 tests/ui.sh /tmp    # both web pages in a real browser; saves screenshots
 tests/ha.sh         # integration and alerts in a throwaway Home Assistant
+tests/tailnet.sh    # remote clients, with a throwaway Tailscale control server
 ```
 
 ## Licence

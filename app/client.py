@@ -2,11 +2,11 @@
 import base64
 import datetime
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import secrets
-import socket
 import ssl
 import threading
 import time
@@ -22,7 +22,9 @@ from .browser import Browser, guarded
 from .core import DB
 from .encrypted import Restic, ResticError
 from .remote import RemoteReadable
+from .route import Route
 from .schedule import Schedule, around
+from .tailnet import Tailnet
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, paths TEXT, excludes TEXT,
@@ -53,15 +55,6 @@ def pinned_context(pem):
     return ctx
 
 
-def fetch_cert(host, port, fingerprint):
-    ctx = ssl._create_unverified_context()
-    with socket.create_connection((host, port), 10) as raw, ctx.wrap_socket(raw) as s:
-        der = s.getpeercert(True)
-    if not secrets.compare_digest(hashlib.sha256(der).hexdigest(), fingerprint):
-        raise HTTPException(400, "The server's identity does not match this code")
-    return ssl.DER_cert_to_PEM_cert(der)
-
-
 def build(data, require, port, web_cert_path):
     browser = Browser()
     inside, outside = browser.inside, browser.outside
@@ -75,12 +68,20 @@ def build(data, require, port, web_cert_path):
     progress, busy = {}, threading.Lock()
     ui = APIRouter(prefix="/api", dependencies=[Depends(require)])
 
+    def target():
+        s = db.get("server")
+        return s and {"host": s["host"], "port": s["port"], "store_port": s["store_port"], "tail": s.get("tail"),
+                      "fingerprint": hashlib.sha256(ssl.PEM_cert_to_DER_cert(s["web_cert"])).hexdigest()}
+
+    tailnet = Tailnet(data, "client")
+    route = Route(target, tailnet)
+
     def restic():
         s = db.get("server")
         if not s:
             raise HTTPException(409, "Pair with a server first")
         return Restic(f"rest:https://{s['id']}:{s['password']}@{s['host']}:{s['store_port']}/{s['id']}/",
-                      db.get("key"), cert, os.path.join(data, "cache"))
+                      db.get("key"), cert, os.path.join(data, "cache"), proxy=route.url())
 
     def on_server(**options):
         """An HTTP client for the server, signed in as this machine."""
@@ -88,7 +89,7 @@ def build(data, require, port, web_cert_path):
         if not s:
             raise HTTPException(409, "Pair with a server first")
         return httpx.Client(base_url=f"https://{s['host']}:{s['port']}", verify=pinned_context(s["web_cert"]),
-                            headers={"Authorization": f"Bearer {s['token']}"}, timeout=60, **options)
+                            headers={"Authorization": f"Bearer {s['token']}"}, timeout=60, proxy=route.url(), **options)
 
     def send_readable(j, paths, skip, on_progress):
         s = db.get("server")
@@ -96,7 +97,7 @@ def build(data, require, port, web_cert_path):
             raise HTTPException(409, "Pair with a server first")
         filter_text = tunnel.rules([outside(p) for p in paths], j["excludes"], [outside(p) for p in skip])
         return tunnel.send(f"wss://{s['host']}:{s['port']}/api/agent/readable/{j['uid']}?name={urllib.parse.quote(j['name'], safe='')}",
-                           pinned_context(s["web_cert"]), s["token"], browser.root, filter_text, on_progress)
+                           pinned_context(s["web_cert"]), s["token"], browser.root, filter_text, on_progress, route.url())
 
     def job_row(jid):
         rows = db.q("SELECT * FROM jobs WHERE id=?", jid)
@@ -147,8 +148,13 @@ def build(data, require, port, web_cert_path):
                 return
             r.raise_for_status()
             contact.update(ok_at=time.time(), error="", reply=r.json())
+            tail = contact["reply"].get("tail")
+            # Remembered for the day the server can only be reached that way. Not forgotten when Tailscale is briefly off.
+            if tail and tail != s.get("tail"):
+                db.set("server", {**s, "tail": tail})
         except (OSError, ValueError, httpx.HTTPError) as e:
             contact["error"] = type(e).__name__
+            route.forget()  # the server may have moved, or something else may have its old address
 
     def heartbeat():
         while not stopping.is_set():
@@ -161,7 +167,7 @@ def build(data, require, port, web_cert_path):
 
     def status():
         jobs, s = all_jobs(), db.get("server")
-        out = {"jobs": jobs, "problems": monitor.job_problems(jobs), "server": None, "storage": None}
+        out = {"jobs": jobs, "problems": monitor.job_problems(jobs) + tailnet.problems(), "server": None, "storage": None}
         if s:
             connected = time.time() - contact["ok_at"] <= monitor.CONTACT_GRACE
             out["server"] = {"address": s["host"], "connected": connected, "last_contact": contact["ok_at"] or None}
@@ -219,8 +225,12 @@ def build(data, require, port, web_cert_path):
             if missing:
                 raise ResticError("Not found: " + ", ".join(missing))
             skip = places.seen_under(browser.root, os.path.join(data, "cache"))
+            check_in()  # the quota may have changed a moment ago
+            for _ in range(3):
+                if contact["error"] and route.needed():
+                    stopping.wait(4)  # Tailscale may be starting, or the server may have moved
+                    check_in()
             if j["kind"] == "encrypted":
-                check_in()  # the quota may have changed a moment ago
                 check_quota()
                 summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"], skip=skip)
                 snapshot = summary["snapshot_id"]
@@ -258,7 +268,7 @@ def build(data, require, port, web_cert_path):
     @ui.get("/client")
     def overview():
         s, now = db.get("server"), status()
-        return {"server": s and {"host": s["host"], "id": s["id"]}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
+        return {"server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
@@ -282,6 +292,16 @@ def build(data, require, port, web_cert_path):
         rows = db.q("SELECT r.id, r.started, j.name FROM runs r JOIN jobs j ON j.id=r.job WHERE r.status='running' ORDER BY r.id DESC LIMIT 1")
         return {"running": {**rows[0], "elapsed": max(0, time.time() - rows[0]["started"]), "progress": progress.get(rows[0]["id"])} if rows else None}
 
+    def find_new(t):
+        if not route.needed():
+            return route.certificate(t, "direct")
+        try:
+            return route.find(t)[1]
+        except OSError:
+            # Right after joining, Tailscale may not have heard of the server yet.
+            time.sleep(3)
+            return route.find(t)[1]
+
     @ui.post("/client/pair")
     def pair(body: PairCode):
         if db.get("server"):
@@ -298,18 +318,24 @@ def build(data, require, port, web_cert_path):
         if key and not replacing:
             raise HTTPException(400, "A recovery key only goes with a code made by Replace this machine")
         try:
-            web_cert = fetch_cert(host, port, fp)
-            with httpx.Client(verify=pinned_context(web_cert), timeout=20) as http:
+            tail = str(ipaddress.IPv4Address(c["t"])) if c.get("t") else None
+            route.trial = {"host": host, "port": port, "store_port": None, "tail": tail, "fingerprint": fp}
+            route.forget()
+            web_cert = ssl.DER_cert_to_PEM_cert(find_new(route.trial))
+            with httpx.Client(verify=pinned_context(web_cert), timeout=20, proxy=route.url()) as http:
                 res = http.post(f"https://{host}:{port}/api/agent/pair", json={"secret": secret})
         except (OSError, httpx.HTTPError) as e:
-            raise HTTPException(502, f"Could not reach the server: {e}") from None
+            hint = ". If it is on another network, connect this machine to Tailscale first" if c.get("t") and not tailnet.joined else ""
+            raise HTTPException(502, f"Could not reach the server: {e}{hint}") from None
+        finally:
+            route.trial = None
         if res.status_code != 200:
             raise HTTPException(400, res.json().get("detail", "The server refused"))
         r = res.json()
         with open(cert, "w") as f:
             f.write(r.pop("store_cert"))
         db.set("key", key or db.get("key") or secrets.token_urlsafe(32))
-        db.set("server", {**r, "host": host, "port": port, "web_cert": web_cert})
+        db.set("server", {**r, "host": host, "port": port, "web_cert": web_cert, "tail": tail})
         for attempt in range(10):
             try:
                 restic().check_connection() if replacing else restic().init()
@@ -433,5 +459,10 @@ def build(data, require, port, web_cert_path):
     def stop():
         stopping.set()
         wake.set()
+        tailnet.close()
 
-    return [ui, *monitor.routers(db, require, "client", port, web_cert_path, status)], stop
+    def moved():
+        route.forget()
+        wake.set()
+
+    return [ui, tailnet.router(require, moved), *monitor.routers(db, require, "client", port, web_cert_path, status)], stop

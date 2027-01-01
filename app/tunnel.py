@@ -114,10 +114,10 @@ def config(root, rules_file):
             'pre-xfer exec = test "$RSYNC_REQUEST" = backup/\n')
 
 
-def send(url, ssl_context, token, root, filter_text, on_progress):
+def send(url, ssl_context, token, root, filter_text, on_progress, proxy=None):
     """Client side. Returns (snapshot, warnings) once the server has a complete copy."""
     try:
-        return asyncio.run(_send(url, ssl_context, token, root, filter_text, on_progress))
+        return asyncio.run(_send(url, ssl_context, token, root, filter_text, on_progress, proxy))
     except InvalidStatus as e:
         raise ReadableError("The server refused. Check that it still lists this machine and runs the same BackUpHub version "
                             f"({e.response.status_code})") from None
@@ -125,7 +125,7 @@ def send(url, ssl_context, token, root, filter_text, on_progress):
         raise ReadableError(f"Lost the connection to the server: {e or type(e).__name__}") from None
 
 
-async def _send(url, ssl_context, token, root, filter_text, on_progress):
+async def _send(url, ssl_context, token, root, filter_text, on_progress, proxy):
     # Asynchronous, so that a slow network, which keeps us waiting to send, never stops us from receiving.
     sender = pumping = None
 
@@ -143,7 +143,7 @@ async def _send(url, ssl_context, token, root, filter_text, on_progress):
             f.write(config(root, f"{d}/rules"))
         try:
             async with connect(url, ssl=ssl_context, additional_headers={"Authorization": f"Bearer {token}"}, max_size=None,
-                               compression=None, proxy=None, open_timeout=15, ping_timeout=60) as ws:
+                               compression=None, proxy=proxy, open_timeout=15, ping_timeout=60) as ws:
                 async for m in ws:
                     if isinstance(m, bytes):
                         with contextlib.suppress(OSError):

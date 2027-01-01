@@ -44,7 +44,7 @@ try:
         s.get_by_label("Name for the new client").fill("HomeServer")
         s.get_by_label("Quota in GiB").fill("5")
         s.get_by_role("button", name="Create pairing code").click()
-        code = s.locator("code").inner_text()
+        code = s.locator("section", has=s.get_by_role("heading", name="Add a client")).locator("code").inner_text()
         c.get_by_label("Pairing code").fill(code)
         c.get_by_role("button", name="Pair", exact=True).click()
         expect(c.get_by_role("heading", name="Recovery key")).to_be_visible(timeout=20000)
@@ -190,6 +190,12 @@ try:
             cid = db.execute("SELECT id FROM clients").fetchone()[0]
             db.executemany("INSERT OR REPLACE INTO history VALUES(?,?,?)", [(who, now - h, int(n * G)) for h in range(1, 336) for who, n in ((cid, 4.2 - h // 24 * .25), ("", 200 - h / 24))])
         c.reload()
+        for pg, tag in ((s, "server"), (c, "client")):
+            remote = pg.locator("section", has=pg.get_by_role("heading", name="Remote access"))
+            remote.get_by_text("How to get a key").click()
+            expect(remote.get_by_text(f"choose tag:backuphub-{tag}")).to_be_visible()
+            expect(remote.get_by_role("button", name="Connect to Tailscale")).to_be_visible()
+            remote.screenshot(path=f"{SHOTS}/remote-{tag}.png")
         mine = c.locator("section", has=c.get_by_role("heading", name="Your storage"))
         expect(mine.get_by_text("of 5.0 GiB used")).to_be_visible(timeout=15000)
         expect(mine.locator("svg")).to_have_count(1)

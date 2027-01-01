@@ -15,6 +15,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import certs, convert, monitor, tunnel, usage
+from .tailnet import Tailnet
 from .browser import Browser, chunks, guarded
 from .core import DB, digest
 from .encrypted import Restic
@@ -156,6 +157,7 @@ def build(data, require, port, web_cert):
 
     space = usage.Usage(db, storage, readable_jobs, enforce)
     space.start()
+    tailnet = Tailnet(data, "server")
 
     def readable(cid, uid):
         for i, _, folder in readable_jobs(cid):
@@ -263,7 +265,7 @@ def build(data, require, port, web_cert):
         db.q("DELETE FROM invites WHERE expires<?", time.time())
         db.q("INSERT INTO invites(secret,name,expires,client,quota) VALUES(?,?,?,?,?)", digest(secret), name, time.time() + 3600, cid, quota)
         code = json.dumps({"h": db.get("address"), "p": port, "f": monitor.fingerprint(web_cert), "s": secret,
-                           "r": bool(cid)})
+                           "r": bool(cid), **({"t": tailnet.address} if tailnet.address else {})})
         return {"code": base64.urlsafe_b64encode(code.encode()).decode(), "expires_in": 3600}
 
     @ui.post("/server/invites")
@@ -401,13 +403,13 @@ def build(data, require, port, web_cert):
             measured[cid] = runs
             space.request(cid)
         return {"storage": space.storage_for(cid) or monitor.disk(storage, db.get("storage_warn")), "used": space.used(cid),
-                "store_running": store.running()}
+                "tail": tailnet.address, "store_running": store.running()}
 
     started = time.time()
 
     def status():
         d = monitor.disk(storage, db.get("storage_warn"))
-        problems = monitor.low_disk("Backup storage", d)
+        problems = monitor.low_disk("Backup storage", d) + tailnet.problems()
         if db.get("address") and not store.running():
             problems.append("The storage service is not running")
         clients = []
@@ -424,4 +426,4 @@ def build(data, require, port, web_cert):
             clients.append({"id": c["id"], "storage": quota, "name": c["name"], "connected": connected, "last_seen": c["last_seen"], "jobs": jobs})
         return {"problems": problems, "storage": d, "clients": clients}
 
-    return [ui, public, *monitor.routers(db, require, "server", port, web_cert, status)], lambda: (space.close(), store.close())
+    return [ui, public, tailnet.router(require), *monitor.routers(db, require, "server", port, web_cert, status)], lambda: (tailnet.close(), space.close(), store.close())

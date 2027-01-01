@@ -218,7 +218,7 @@ async function serverPage() {
     card("Storage", meter(s.disk_total - s.disk_free, s.disk_total), sharing, graphs,
       s.address && el("div", { className: s.store_running ? "ok" : "failed", textContent: s.store_running ? "Ready for backups" : "Storage service is not running" }),
       addr.node, el("div", { className: "row" }, button("Save address", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); await serverPage(); }))),
-    await monitorCard(true));
+    await tailnetCard("server", serverPage), await monitorCard(true));
   draw(s, await api("GET", "/server/usage"));
   timer = setInterval(async () => { try { fill(await api("GET", "/server")); } catch (e) { say(e.message); } }, 10000);
 }
@@ -233,6 +233,34 @@ async function monitorCard(disk) {
         const r = await api("POST", "/monitor/code"); s.connected = true;
         out.replaceChildren(soft("Paste this into the BackUpHub integration in Home Assistant."), code(r.code));
       })), out);
+}
+
+const POLICY = `"tagOwners": {
+  "tag:backuphub-server": ["autogroup:admin"],
+  "tag:backuphub-client": ["autogroup:admin"]
+},
+"grants": [
+  {"src": ["tag:backuphub-client"], "dst": ["tag:backuphub-server"], "ip": ["tcp:8443", "tcp:8200"]}
+],`;
+async function tailnetCard(role, reload) {
+  const t = await api("GET", "/tailnet"), key = field("Auth key", { type: "password", autocomplete: "off", placeholder: "tskey-auth-..." }), tag = "tag:backuphub-" + role;
+  const intro = soft(role === "server" ? "Lets clients on other networks back up to this server through Tailscale. You do not need to open any ports on a router." : "Lets this machine reach its backup server from another network. Only needed if they are not on the same network.");
+  const link = (href, textContent) => el("a", { href, textContent, target: "_blank", rel: "noopener" });
+  if (t.joined) return card("Remote access", intro,
+    el("div", { className: t.connected ? "ok" : "warning", textContent: t.connected ? "Connected to Tailscale as " + t.address : t.needs_login ? "Tailscale needs a new key. Disconnect, then connect again" : "Connecting to Tailscale" }),
+    t.connected && !t.tags.includes(tag) && el("div", { className: "warning", textContent: "This machine does not have the tag " + tag + ", so the access rules below do not cover it." }),
+    role === "server" && soft("New pairing codes include this address. Clients that are already paired learn it by themselves."),
+    el("div", { className: "row" }, button("Disconnect from Tailscale", async () => {
+      if (!confirm(role === "server" ? "Clients on other networks will not be able to back up. Disconnect?" : "Disconnect from Tailscale? If the server is on another network, backups will fail.")) return;
+      await api("DELETE", "/tailnet"); await reload();
+    })));
+  return card("Remote access", intro, el("details", {}, el("summary", { textContent: "How to get a key" }), el("ol", {},
+    step("Create a free account at Tailscale.", el("p", {}, link("https://tailscale.com", "tailscale.com"), ". Use the same account for the server and its clients.")),
+    step("Once per account, limit what clients can reach.", para("In the Tailscale console, open the access controls and add this. If tagOwners or grants is already there, add the lines inside it instead."), code(POLICY),
+      para("A new account also has a rule that lets every device reach every other. In that rule, change the \"src\" from \"*\" to \"autogroup:member\". Your own devices keep working, and BackUpHub clients can then reach only the backup server. Without this step, clients can reach all your devices.")),
+    step("Make a key.", el("p", {}, "On the ", link("https://console.tailscale.com/admin/settings/keys", "Keys page"), ", choose Generate auth key. Turn on Tags and choose " + tag + ". Leave Reusable and Ephemeral off.")),
+    step("Paste it here."))), key.node,
+    el("div", { className: "row" }, button("Connect to Tailscale", async () => { await api("POST", "/tailnet", { auth_key: key.input.value.trim() }); await reload(); }, "primary")));
 }
 
 const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -445,10 +473,10 @@ async function clientPage() {
   const pairCode = field("Pairing code from the server", { rows: 3 }, "textarea");
   const recovery = field("Recovery key (only when replacing a lost machine)", { type: "password", autocomplete: "off" }), form = jobForm({ name: "", kind: "encrypted", paths: [], excludes: [], schedule: OFF }, s.clock);
   const pairing = s.server
-    ? card("Server", el("div", { className: "ok", textContent: "Paired with " + s.server.host }), el("div", { className: "row" }, button("Browse all backups", allBackups), button("Show recovery key", async () => showKey((await api("GET", "/client/recovery-key")).recovery_key))), keyOut)
+    ? card("Server", el("div", { className: "ok", textContent: "Paired with " + s.server.host + (s.server.via === "tailscale" ? ", through Tailscale" : "") }), el("div", { className: "row" }, button("Browse all backups", allBackups), button("Show recovery key", async () => showKey((await api("GET", "/client/recovery-key")).recovery_key))), keyOut)
     : card("Pair with a server", pairCode.node, recovery.node, el("div", { className: "row" }, button("Pair", async () => { const r = await api("POST", "/client/pair", { code: pairCode.input.value, recovery_key: recovery.input.value }); await clientPage(); main.prepend(card("Recovery key", soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: r.recovery_key }))); }, "primary")));
   main.replaceChildren(live.node, card("Backup jobs", trouble, jobs), ...(s.server ? [card("Your storage", space, graph)] : []), pairing,
-    card("Add a job", ...form.node, el("div", { className: "row" }, button("Save job", async () => { await api("POST", "/client/jobs", form.value()); await clientPage(); }, "primary"))), card("History", runs), await monitorCard());
+    card("Add a job", ...form.node, el("div", { className: "row" }, button("Save job", async () => { await api("POST", "/client/jobs", form.value()); await clientPage(); }, "primary"))), card("History", runs), await tailnetCard("client", clientPage), await monitorCard());
   // Fetched after the page is up, because the server may be slow or away.
   if (s.server) api("GET", "/client/usage").then(u => graph.replaceChildren(usageChart("Space used", u, s.storage && s.storage.quota ? s.storage.total : 0, "Quota"))).catch(() => {});
   let tick = 0, waiting = false;

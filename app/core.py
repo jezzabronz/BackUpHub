@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -15,6 +16,11 @@ from pydantic import BaseModel, Field
 from . import __version__
 
 SESSION_SECONDS = 12 * 3600
+
+
+def guarded_name(text):
+    """A machine name that is safe to use in a network name."""
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:30] or "machine"
 
 
 def digest(secret):

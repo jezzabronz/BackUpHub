@@ -25,10 +25,12 @@ class Restic:
     archives = ("zip", "tar")
     prefixed = True  # paths start with /host, as the client saw them
 
-    def __init__(self, repo, password, cacert=None, cache_dir=None, connect_timeout=30):
+    def __init__(self, repo, password, cacert=None, cache_dir=None, connect_timeout=30, proxy=None):
         self.connect_timeout = connect_timeout
         # Secrets go through the environment so they never show in `ps`.
         self.env = {**os.environ, "RESTIC_REPOSITORY": repo, "RESTIC_PASSWORD": password, "RESTIC_PROGRESS_FPS": "2"}
+        if proxy:
+            self.env["HTTPS_PROXY"] = proxy
         self.base = ["restic", "--json"]
         if cacert:
             self.base += ["--cacert", cacert]

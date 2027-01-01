@@ -1,0 +1,127 @@
+"""Finds a way from a client to its server: directly, or through Tailscale.
+
+Everything that talks to the server (our own requests, rsync's tunnel and restic) uses the server's usual address and
+goes through the small proxy here, which carries it by whichever way works. So nothing else has to know, and the
+certificates stay valid when the server moves to another network.
+"""
+import hashlib
+import socket
+import socketserver
+import ssl
+import threading
+import time
+
+# The first contact between two machines on a tailnet can take several seconds to set up.
+PROBE_SECONDS, REMEMBER_SECONDS = {"direct": 4, "tailscale": 15}, 300
+
+
+class Route:
+    def __init__(self, server, tailnet):
+        """server() gives {host, port, store_port, tail, fingerprint}, or None when not paired."""
+        self.server, self.tailnet = server, tailnet
+        self.trial = None  # a server that is being paired with
+        self.via, self.found_at, self.lock = None, 0, threading.Lock()
+        self.proxy = None
+
+    def target(self):
+        return self.trial or self.server()
+
+    def needed(self):
+        t = self.target()
+        return bool(t and t.get("tail") and self.tailnet.joined)
+
+    def url(self):
+        """Where programs should send their requests to this server, or None to connect by themselves."""
+        if not self.needed():
+            return None
+        with self.lock:
+            if not self.proxy:
+                self.proxy = socketserver.ThreadingTCPServer(("127.0.0.1", 0), self._handler())
+                self.proxy.daemon_threads = True
+                threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
+            return f"http://127.0.0.1:{self.proxy.server_address[1]}"
+
+    def forget(self):
+        self.found_at = 0
+
+    def _connect(self, t, via, port, timeout):
+        if via == "tailscale":
+            return self.tailnet.open(t["tail"], port, timeout)
+        s = socket.create_connection((t["host"], port), timeout)
+        s.settimeout(None)
+        return s
+
+    def certificate(self, t, via):
+        """The server's certificate, in binary. Raises OSError if something else answers at that address."""
+        ctx = ssl._create_unverified_context()
+        with self._connect(t, via, t["port"], PROBE_SECONDS[via]) as raw:
+            raw.settimeout(15)
+            with ctx.wrap_socket(raw) as s:
+                der = s.getpeercert(True)
+        if hashlib.sha256(der).hexdigest() != t["fingerprint"]:
+            raise OSError("The machine at that address is not the backup server")
+        return der
+
+    def find(self, t):
+        """Directly if possible, which is faster. Another network may have a different machine at the same address,
+        so each way is checked by the server's certificate."""
+        errors = []
+        for via in ("direct", "tailscale"):
+            try:
+                return via, self.certificate(t, via)
+            except OSError as e:
+                errors.append(f"{via}: {e}")
+        raise OSError("; ".join(errors))
+
+    def open(self, port):
+        t = self.target()
+        for fresh in (False, True):
+            if fresh or time.time() - self.found_at > REMEMBER_SECONDS:
+                self.via, self.found_at = None, 0
+                self.via = self.find(t)[0]
+                self.found_at = time.time()
+            try:
+                return self._connect(t, self.via, port, 10)
+            except OSError:
+                if fresh:
+                    raise
+
+    def _handler(route):
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.settimeout(30)
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    if len(head) > 8192 or not (more := self.request.recv(4096)):
+                        return
+                    head += more
+                t, line = route.target(), head.split(b"\r\n")[0].decode(errors="replace").split()
+                allowed = [f"{t['host']}:{p}" for p in (t["port"], t["store_port"]) if p] if t else []
+                if len(line) != 3 or line[0] != "CONNECT" or line[1] not in allowed:
+                    return self.request.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                try:
+                    far = route.open(int(line[1].rpartition(":")[2]))
+                except OSError:
+                    return self.request.sendall(b"HTTP/1.1 502 Cannot reach the server\r\n\r\n")
+                with far:
+                    self.request.settimeout(None)
+                    self.request.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                    other = threading.Thread(target=pump, args=(far, self.request), daemon=True)
+                    other.start()
+                    pump(self.request, far)
+                    other.join()
+        return Handler
+
+
+def pump(a, b):
+    try:
+        while data := a.recv(262144):
+            b.sendall(data)
+        b.shutdown(socket.SHUT_WR)
+    except OSError:
+        # One direction broke, so the other is no use either.
+        for s in (a, b):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
