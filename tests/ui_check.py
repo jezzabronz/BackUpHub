@@ -1,4 +1,6 @@
 """Clicks through both web pages in a real browser. Run with tests/ui.sh."""
+import struct
+import zlib
 import os, re, sqlite3, subprocess, sys, tempfile, time, zipfile
 import httpx
 from playwright.sync_api import expect, sync_playwright
@@ -225,10 +227,10 @@ try:
         c.get_by_label("Find by name").fill("nothing like this")
         c.get_by_label("Find by name").press("Enter")
         expect(c.get_by_text("No matching changes")).to_be_visible()
-        with c.expect_popup() as shown:
-            c.locator(".version").last.get_by_role("link", name="Open").click()
-        expect(shown.value.get_by_text("first")).to_be_visible()
-        shown.value.close()
+        c.locator(".version").last.get_by_role("button", name="Open").click()
+        expect(c.get_by_role("dialog").get_by_text("first", exact=True)).to_be_visible()
+        expect(c.get_by_role("button", name="Next")).to_have_count(0)
+        c.get_by_role("dialog").get_by_role("button", name="Close").click()
         c.locator(".version").last.get_by_role("button", name="Restore this version").click()
         c.get_by_label("New folder").fill("older")
         c.get_by_role("button", name="Start restore").click()
@@ -263,7 +265,14 @@ try:
             c.screenshot(path=f"{SHOTS}/overview-{width}.png", full_page=True)
         c.set_viewport_size({"width": 1100, "height": 900})
         c.get_by_role("tab", name="Overview").press("ArrowRight")
-        expect(c.get_by_role("tab", name="Jobs")).to_be_focused()
+        expect(c.get_by_role("tab", name="Explorer")).to_be_focused()
+        # The client's own backups as folders, without being asked for a key.
+        c.get_by_role("button", name="Encrypted backups, folder").click()
+        c.get_by_role("button", name="Docs, folder", exact=True).click()
+        c.get_by_role("button", name="docs, folder", exact=True).click()
+        c.locator(".entry", has_text=EVIL).click()
+        expect(c.get_by_role("button", name="Older versions")).to_be_visible()
+        c.screenshot(path=f"{SHOTS}/explorer-client.png", full_page=True)
         tab(c, "History")
         expect(c.get_by_role("cell", name="Notes").first).to_be_visible()
         tab(c, "Overview")
@@ -304,11 +313,8 @@ try:
         expect(s.get_by_role("heading", name="Choose how to recover")).to_be_visible()
         s.screenshot(path=f"{SHOTS}/guide.png", full_page=True)
         tab(s, "Clients")
-        before = len(problems)
         s.get_by_role("button", name="Browse encrypted backups").click()
         s.get_by_label("Recovery key for HomeServer").fill(key)
-        assert all("423" in x for x in problems[before:]), problems
-        del problems[before:]
         s.get_by_role("button", name="Open backups").click()
         s.get_by_label("Backup from").select_option(index=1)  # the newest is Videos
         expect(s.get_by_role("button", name="docs, folder")).to_be_visible()
@@ -329,9 +335,146 @@ try:
         s.get_by_role("button", name="Delete these").first.click()
         expect(s.get_by_role("button", name="Delete these")).to_have_count(rows - 1, timeout=15000)
         s.get_by_role("button", name="Back", exact=True).click()
+        # The key is asked for every time, however the backups were left, and the server itself has locked them.
+        snapshots = "async () => { const d = await (await fetch('/api/server')).json(); return (await fetch('/api/server/sources/' + d.clients[0].id + '/snapshots')).status; }"
+        for leave in ("button", "reload", "elsewhere"):
+            s.get_by_role("button", name="Browse encrypted backups").click()
+            s.get_by_label("Recovery key for HomeServer").fill(key)
+            s.get_by_role("button", name="Open backups").click()
+            expect(s.get_by_label("Backup from")).to_be_visible()
+            assert s.evaluate(snapshots) == 200
+            if leave == "button":
+                s.get_by_role("button", name="Lock and go back").click()
+            elif leave == "reload":
+                s.reload()
+            else:
+                s.goto("about:blank")
+                s.go_back()
+            expect(s.get_by_role("button", name="Browse encrypted backups")).to_be_visible()
+            before = len(problems)
+            assert s.evaluate(snapshots) == 423, leave
+            s.wait_for_timeout(200)
+            assert all("423" in x for x in problems[before:]), problems
+            del problems[before:]
         s.get_by_role("button", name="Browse encrypted backups").click()
+        expect(s.get_by_label("Recovery key for HomeServer")).to_have_value("")
+        s.get_by_role("button", name="Back", exact=True).click()
+        # The Explorer tab: machines, then backups, then files. Encrypted ones ask each time they are entered.
+        tab(s, "Explorer")
+        s.get_by_role("button", name="HomeServer, folder").click()
+        s.screenshot(path=f"{SHOTS}/explorer-machine.png", full_page=True)
+        for again in (False, True):
+            s.get_by_role("button", name="Encrypted backups, folder").click()
+            expect(s.get_by_label("Recovery key for HomeServer")).to_have_value("")
+            s.screenshot(path=f"{SHOTS}/explorer-locked.png", full_page=True)
+            s.get_by_label("Recovery key for HomeServer").fill(key)
+            s.get_by_role("button", name="Unlock").click()
+            s.locator(".entry").first.click()
+            expect(s.get_by_label("Files as they were on")).to_be_visible()
+            assert s.evaluate(snapshots) == 200
+            if again:  # leaving by another tab
+                tab(s, "Storage")
+                expect(s.locator("#panel-explorer .unlock")).to_have_count(0)
+                s.wait_for_timeout(700)
+            else:  # leaving by another folder
+                s.locator(".crumbs").get_by_role("button", name="HomeServer").click()
+                expect(s.get_by_role("button", name="Encrypted backups, folder")).to_be_visible()
+                s.wait_for_timeout(700)
+            before = len(problems)
+            assert s.evaluate(snapshots) == 423, again
+            s.wait_for_timeout(200)
+            assert all("423" in x for x in problems[before:]), problems
+            del problems[before:]
+            assert s.locator(".tree").get_by_role("button", name="Docs", exact=True).count() == 0
+            if again:
+                tab(s, "Explorer")
+        # Files to look at, put straight into the newest readable backup and taken out again below.
+        src = s.evaluate("async () => { const c = (await (await fetch('/api/server')).json()).clients[0]; return [c.id, c.readable.find(b => b.name === 'Notes').id]; }")
+        latest = s.evaluate("async src => (await (await fetch('/api/server/sources/' + src.join('.') + '/snapshots')).json())[0].id", src)
+        newest = next(d for d, _, _ in os.walk(f"{t}/storage/readable") if d.endswith(f"/{latest}/docs") and src[0] in d and src[1] in d)
+        def png(color):
+            part = lambda k, d: struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d))
+            return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", 900, 600, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress((b"\0" + bytes(color) * 900) * 600)) + part(b"IEND", b"")
+        def pdf():
+            text, out, at = b"BT /F1 40 Tf 60 700 Td (A page from a backup) Tj ET", b"%PDF-1.4\n", []
+            for i, x in enumerate((b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>", b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+                                   b"<</Length %d>>stream\n%s\nendstream" % (len(text), text), b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"), 1):
+                at.append(len(out))
+                out += b"%d 0 obj%s endobj\n" % (i, x)
+            return out + b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % n for n in at) + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % len(out)
+        extras = {"a.png": png((200, 90, 30)), "b.png": png((30, 120, 200)), "c.png": png((40, 150, 90)), "broken.jpg": b"not a picture", "long.txt": b"line of text\n" * 200000, "fake.txt": b"\0\1\2" * 50,
+                  "page.html": b"<title>t</title><p>page shown</p><script>parent.document.title = 'ran'</script>", "paper.pdf": pdf()}
+        for name, data in extras.items():
+            with open(f"{newest}/{name}", "wb") as f:
+                f.write(data)
+        s.get_by_role("button", name="Notes, folder").click()
+        s.get_by_role("button", name="docs, folder").click()
+        box, entry = s.get_by_role("dialog"), lambda name: s.locator(".pane .entry", has_text=name)
+        photo = lambda name: s.wait_for_function("n => { const i = document.querySelector('.stage img'); return i && i.alt === n && i.naturalWidth === 900; }", arg=name)
+        entry("a.png").click()
+        s.get_by_role("button", name="Open", exact=True).click()
+        photo("a.png")
+        expect(box.get_by_text("1 of 4")).to_be_visible()  # only the pictures
+        s.screenshot(path=f"{SHOTS}/viewer-photo.png")
+        box.get_by_role("button", name="Next").click()
+        photo("b.png")
+        s.keyboard.press("ArrowRight")
+        expect(box.get_by_text("could not show this file")).to_be_visible()  # broken.jpg
+        s.keyboard.press("ArrowRight")
+        photo("c.png")
+        s.keyboard.press("ArrowRight")
+        photo("a.png")  # and round again
+        box.get_by_role("button", name="Previous").click()
+        photo("c.png")
+        s.keyboard.press("Escape")
+        expect(box).to_have_count(0)
+        entry("long.txt").dblclick()
+        expect(box.get_by_text("Only the start is shown")).to_be_visible()
+        assert 1 << 20 <= s.evaluate("document.querySelector('.stage pre').textContent.length") < 2400000
+        s.screenshot(path=f"{SHOTS}/viewer-text.png")
+        s.keyboard.press("Escape")
+        before = len(problems)
+        entry("fake.txt").dblclick()
+        expect(box.get_by_text("This file is not text")).to_be_visible()
+        s.keyboard.press("Escape")
+        s.wait_for_timeout(200)
+        assert all("415" in x for x in problems[before:]), problems
+        del problems[before:]
+        entry("page.html").dblclick()
+        expect(s.frame_locator(".stage iframe").get_by_text("page shown")).to_be_visible()
+        s.wait_for_timeout(300)
+        assert s.title() == "BackUpHub", "a script from a backup ran"
+        assert all("sandboxed" in x for x in problems[before:]), problems
+        del problems[before:]
+        s.keyboard.press("Escape")
+        entry("paper.pdf").dblclick()
+        expect(s.locator(".stage.pdf iframe")).to_have_count(1)
+        s.wait_for_timeout(1500)
+        s.screenshot(path=f"{SHOTS}/viewer-pdf.png")
+        box.get_by_role("button", name="Close").click()
+        s.set_viewport_size({"width": 390, "height": 800})
+        entry("a.png").dblclick()
+        photo("a.png")
+        s.screenshot(path=f"{SHOTS}/viewer-phone.png")
+        s.keyboard.press("Escape")
+        s.set_viewport_size({"width": 1100, "height": 900})
+        for name in extras:
+            os.remove(f"{newest}/{name}")
+        s.locator(".entry", has_text=EVIL).click()
+        with s.expect_download() as d:
+            s.get_by_role("link", name="Download", exact=True).click()
+        assert open(d.value.path()).read() == "hello"
+        s.get_by_role("button", name="Restore", exact=True).click()
+        s.get_by_label("New folder").fill("from-explorer")
+        s.get_by_role("button", name="Start restore").click()
+        expect(s.get_by_text(re.compile(r"^Finished\..*mnt/from-explorer$"))).to_be_visible(timeout=20000)
+        for width in (390, 1100, 2560):
+            s.set_viewport_size({"width": width, "height": 900 if width < 2000 else 1440})
+            assert s.evaluate("document.documentElement.scrollWidth") <= width, f"explorer scrolls sideways at {width}"
+            s.screenshot(path=f"{SHOTS}/explorer-{width}.png", full_page=True)
+        s.set_viewport_size({"width": 1100, "height": 900})
+        tab(s, "Clients")
         # Readable backups need no key.
-        s.get_by_role("button", name="Lock", exact=True).click()
         s.get_by_role("button", name="Browse Notes").click()
         walk(s, "from-readable")
         s.set_viewport_size({"width": 390, "height": 800})

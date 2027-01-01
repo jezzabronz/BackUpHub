@@ -353,7 +353,19 @@ class E2E(unittest.TestCase):
         z = self.s.get(f"{src}/{snap['id']}/download", params={"path": "/docs", "archive": "zip"})
         with zipfile.ZipFile(io.BytesIO(z.content)) as f:
             self.assertEqual([f.read(n) for n in f.namelist() if n.endswith("#1.txt")], [b"version one"])
-        self.ok(self.s.post(f"{src}/lock"))
+        # Another browser signed in to the same server has to enter the key itself, and cannot lock this one.
+        with httpx.Client(base_url=self.s.base_url, verify=False, timeout=40) as other:
+            self.ok(other.post("/login", json={"password": PW}))
+            self.assertEqual(other.get(f"{src}/snapshots").status_code, 423)
+            self.assertEqual(other.get(f"{src}/{snap['id']}/download", params={"path": "/docs", "archive": "zip"}).status_code, 423)
+            self.ok(other.post("/server/lock"))
+            self.ok(self.s.get(f"{src}/snapshots"))
+            self.ok(other.post(f"{src}/unlock", json={"recovery_key": self.key}))
+            self.ok(other.get(f"{src}/snapshots"))
+            self.ok(other.post("/logout"))
+            self.assertEqual(other.get(f"{src}/snapshots").status_code, 401)
+        self.ok(self.s.get(f"{src}/snapshots"))
+        self.ok(self.s.post("/server/lock"))
         self.assertEqual(self.s.get(f"{src}/snapshots").status_code, 423)
         # A brand new machine takes over, and the old one is cut off.
         code = self.ok(self.s.post(f"/server/clients/{cid}/replace"))["code"]

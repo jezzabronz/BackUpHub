@@ -9,7 +9,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Or readable backups, for your own server.** Dated folders of ordinary files on the server's disk that you can open without BackUpHub. Unchanged files take no extra space. You choose per job.
 - **Schedules**, set per job in the browser.
 - **Live progress**: a progress bar and the file being backed up right now.
-- **Browse and restore from either machine**, as normal files. If the client dies, the server's page has a full recovery guide.
+- **Browse and restore from either machine**, as normal files and folders in the **Explorer** tab. Photos, videos, PDFs and text open in the page, with arrows to the next one. If the client dies, the server's page has a full recovery guide.
 - **Remote clients**: back up from another network through Tailscale, built in, with no router ports to open.
 - **Servers can back up to other servers**, and one machine can be a server and a client at once.
 - **Quotas and graphs**: give each client its own share of the disk, and see what each backup uses, how it grows, and how recent backups went.
@@ -116,7 +116,7 @@ Click a file, then **Open**. Its older versions have **Open** too. It opens in a
 | On the server's disk | Unreadable without the recovery key | Normal files in `readable/MACHINE/JOB/DATE/` |
 | Best for | A server you do not fully control | Your own server |
 | Space | Only changed parts of files, compressed | Changed files are stored whole |
-| Browse on the server's page | With the recovery key | With just the server login |
+| Browse on the server's page | With the recovery key, every time | With just the server login |
 
 Both are encrypted on the way to the server. Encrypted is better for big files that change a little each time, such as VM disks. For readable backups, the server's disk needs a Linux filesystem such as ext4, Btrfs or ZFS. Before a readable backup starts, the server checks that it fits.
 
@@ -333,7 +333,7 @@ Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media
 ## Security
 
 - Traffic is encrypted with TLS. Pairing and monitoring codes include the machine's certificate fingerprint, so an impostor is rejected.
-- Files are encrypted on the client. The server only sees the key if you enter it there to browse, and then keeps it in memory for up to 30 minutes after its last use.
+- Files are encrypted on the client. The server only sees the key if you enter it there to browse. It asks every time, keeps the key in memory for that browser only, and locks the backups again when you leave them, sign out, or do nothing for 30 minutes.
 - The client cannot overwrite backups on the server, and can only delete old encrypted ones after the server has made a [safety copy](#old-backups). Someone with root on the server can still delete them, but not read them.
 - The client stores its recovery key, so anyone with root on the client, or its web password, can read its backups.
 
