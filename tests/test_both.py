@@ -83,6 +83,7 @@ class Both(BaseTestCase):
         far = far.replace("m - encrypted", "m - compact").rsplit("-", 1)[0] + "-" + kept["m - compact (server copy)"]
         newest = sorted(n for n in os.listdir(far) if n[0] == "2")[-1]
         self.assertEqual(len(Restic(f"{far}/{newest}", None).snapshots()), 1)
+        Restic(f"{far}/{newest}", None)._run("check")
         # Nothing at the far end counts as its own, so copying back would send nothing round in circles.
         from app import copies
         self.assertEqual(copies.parts(f"{self.t}/storage", f"{self.t}/server"), [])
