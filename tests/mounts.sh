@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.." || exit 1
 t=$(mktemp -d); trap 'docker run --rm -v "$t:/t" --entrypoint sh backuphub:dev -c "rm -rf /t/*"; rmdir "$t"' EXIT
 mkdir -p "$t/home/hub/data/cache" "$t/home/docs"; echo hello > "$t/home/docs/a.txt"; echo s > "$t/home/hub/settings"
 timeout -k 5 55 docker run --rm --init --memory 1g -i -e PYTHONPATH=/srv -e PYTHONDONTWRITEBYTECODE=1 -e "JOB=$t/home" \
-  -v "$PWD/app:/srv/app:ro" -v /:/host:ro,rslave -v "$t/home/hub/data:/data" --entrypoint python backuphub:dev -W ignore - <<'PY'
+  -v "$PWD/app:/srv/app:ro" -v /:/host:ro,rslave -v "$t/home/hub/data:/data" --tmpfs /targets/mnt/usb --entrypoint python backuphub:dev -W ignore - <<'PY'
 import os, subprocess, sys, time, httpx
 os.makedirs("/storage"); procs = []
 def start(role, port, data):
@@ -36,6 +36,18 @@ try:
         ls = lambda p: [n["name"] for n in ok(c.get(f"/client/sources/{jid}/{run['snapshot']}/files", params={"path": home + p}))]
         assert ls("") == ["docs", "hub"] and ls("/docs") == ["a.txt"] and "settings" in ls("/hub"), ls("")
         assert "client.db" in ls("/hub/data") and "cache" not in ls("/hub/data"), ls("/hub/data")
+    # Disks mounted under /mnt are offered for storage, and one that goes missing is noticed.
+    sys.path.insert(0, "/srv")
+    from app.core import DB
+    from app.storage import Place
+    db = DB("/tmp/t.db", "CREATE TABLE clients(id);")
+    p = Place(db, "/srvdata", "/storage", "/targets")
+    usb = next(o for o in p.options() if o["name"] == "/mnt/usb")
+    assert usb["folder"] and not usb["system"] and usb["total"], usb
+    p.choose(usb["id"], "my backups/here")
+    assert p.ok() and p.path == "/targets/mnt/usb/my backups/here" and p.shown(p.path) == "/mnt/usb/my backups/here", p.path
+    os.rename("/targets/mnt/usb/my backups", "/targets/mnt/usb/gone")
+    assert not p.ok() and "missing" in p.problem()
     print("MOUNT CHECK PASSED")
 finally:
     for p in procs:

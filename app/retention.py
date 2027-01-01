@@ -17,6 +17,14 @@ class Keep(BaseModel):
         return datetime.timedelta(days=round(self.months * 30.44))
 
 
+def old_snapshots(listing, keep):
+    """Ids of the encrypted backups to delete, from a listing. Each job's are counted by themselves."""
+    jobs = {}
+    for s in listing:
+        jobs.setdefault((s["name"], tuple(s["paths"])), {})[s["id"]] = datetime.datetime.fromtimestamp(s["time"])
+    return [i for times in jobs.values() for i in expired(times, keep)]
+
+
 def expired(times, keep):
     """The ids to delete from {id: datetime}. Ages count back from the newest backup, so a machine that has been off for
     a long time keeps its whole history. The newest backup always stays."""

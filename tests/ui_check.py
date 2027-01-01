@@ -11,6 +11,7 @@ with open(f"{t}/host/docs/{EVIL}", "w") as f:
     f.write("hello")
 procs = []
 def start(role, port, **env):
+    env.setdefault("HUB_HEARTBEAT", "5")
     procs.append(subprocess.Popen([sys.executable, "-m", "app"], env={**os.environ, "HUB_ROLE": role, "HUB_PORT": str(port), "HUB_DATA": f"{t}/{role}", **env}))
     for _ in range(100):
         try:
@@ -37,6 +38,10 @@ try:
             pg.get_by_label("Choose a password").fill(PW)
             pg.get_by_role("button", name="Finish setup").click()
             return pg
+        def add(pg, folder):
+            """Chooses a folder to back up: open it, then add it."""
+            pg.locator(".pane").get_by_role("button", name=folder + ", folder").click()
+            pg.get_by_role("button", name="Add this folder").click()
         s, c = page(9443, "server"), page(9444, "client")
         s.get_by_label("Address clients use").fill("127.0.0.1")
         s.get_by_role("button", name="Save address").click()
@@ -56,7 +61,7 @@ try:
         c.get_by_label("Schedule").select_option("weekly")
         c.get_by_label("Sunday").check()
         c.get_by_label("Time (").fill("03:15")
-        c.get_by_role("button", name="Add", exact=True).click()
+        add(c, "docs")
         c.get_by_role("button", name="Save job").click()
         expect(c.get_by_text("Every Sunday at 03:15")).to_be_visible()
         c.get_by_role("button", name="Edit", exact=True).click()
@@ -83,7 +88,7 @@ try:
                 f.write(os.urandom(25_000_000))
         c.reload()
         c.get_by_label("Name", exact=True).fill("Videos")
-        c.locator(".item", has_text="videos/").get_by_role("button", name="Add", exact=True).click()
+        add(c, "videos")
         c.get_by_role("button", name="Save job").click()
         live = c.locator("section", has=c.get_by_role("heading", name="Backing up now"))
         expect(c.locator("strong", has_text="Videos")).to_be_visible()
@@ -108,10 +113,13 @@ try:
         expect(c.locator("strong", has_text="Videos")).to_have_count(0)
         def walk(pg, folder):
             expect(pg.get_by_role("heading", name="Restore from")).to_be_visible(timeout=15000)
-            pg.get_by_role("button", name="docs/").click()
-            expect(pg.get_by_text(EVIL, exact=True)).to_be_visible()
+            pg.get_by_role("button", name="docs, folder").click()
+            # What can be done with a file only shows once it is clicked.
+            expect(pg.get_by_role("button", name="Restore this folder")).to_be_visible()
+            expect(pg.get_by_role("button", name="Restore", exact=True)).to_have_count(0)
+            pg.locator(".entry", has_text=EVIL).click()
             with pg.expect_download() as d:
-                pg.get_by_role("link", name="Download").click()
+                pg.get_by_role("link", name="Download", exact=True).click()
             assert open(d.value.path()).read() == "hello" and d.value.failure() is None
             pg.get_by_role("button", name="Restore", exact=True).click()
             pg.get_by_label("New folder").fill(folder)
@@ -120,7 +128,7 @@ try:
             assert [f for _, _, fs in os.walk(f"{t}/targets/mnt/{folder}") for f in fs] == [EVIL]
         c.get_by_label("Name", exact=True).fill("Notes")
         c.get_by_label("Storage", exact=True).select_option("readable")
-        c.locator(".item", has_text="docs/").get_by_role("button", name="Add", exact=True).click()
+        add(c, "docs")
         c.screenshot(path=f"{SHOTS}/readable.png", full_page=True)
         c.get_by_role("button", name="Save job").click()
         expect(c.get_by_text("Readable, on the server: /docs")).to_be_visible()
@@ -128,7 +136,7 @@ try:
         expect(c.get_by_text("Last run ok")).to_have_count(2, timeout=20000)
         c.get_by_role("button", name="Browse all backups").click()
         c.get_by_role("button", name="Browse Notes").click()
-        expect(c.get_by_role("button", name="docs/")).to_be_visible()
+        expect(c.get_by_role("button", name="docs, folder")).to_be_visible()
         c.get_by_role("button", name="Back", exact=True).click()
         c.get_by_role("button", name="Back", exact=True).click()
         c.get_by_role("button", name="Browse and restore").first.click()
@@ -159,12 +167,13 @@ try:
         # The trash can, by way of the tree.
         tree = c.get_by_role("navigation", name="Folders")
         tree.get_by_role("button", name="Trash can", exact=False).last.click()
-        c.locator(".pane").get_by_role("button", name="docs/").click()
-        gone = c.locator(".pane .item", has_text="report.txt")
+        c.locator(".pane").get_by_role("button", name="docs, folder").click()
+        gone = c.locator(".pane .entry", has_text="report.txt")
         expect(gone).to_be_visible()
-        expect(c.locator(".pane .item", has_text="page.html")).to_be_visible()
+        expect(c.locator(".pane .entry", has_text="page.html")).to_be_visible()
         c.screenshot(path=f"{SHOTS}/trash.png", full_page=True)
-        gone.get_by_role("button", name="Restore").click()
+        gone.click()
+        c.get_by_role("button", name="Restore", exact=True).click()
         c.get_by_label("New folder").fill("from-trash")
         c.get_by_role("button", name="Start restore").click()
         expect(c.get_by_text(re.compile(r"^Finished\..*mnt/from-trash$"))).to_be_visible(timeout=20000)
@@ -172,12 +181,23 @@ try:
         tree.get_by_role("button", name="Backup", exact=True).click()
         tree.get_by_role("button", name="docs", exact=True).first.click()
         expect(c.locator(".pane").get_by_text(EVIL, exact=True)).to_be_visible()
+        c.locator(".entry", has_text=EVIL).click()
         c.screenshot(path=f"{SHOTS}/explorer.png", full_page=True)
+        # Icons instead of a list, remembered for next time.
+        c.get_by_role("button", name="Icons").click()
+        expect(c.locator(".files.icons .entry").first).to_be_visible()
+        c.screenshot(path=f"{SHOTS}/icons.png", full_page=True)
+        c.get_by_role("button", name="Recently changed files").click()
+        c.get_by_role("button", name="Back", exact=True).click()
+        c.get_by_role("button", name="Browse and restore").last.click()
+        expect(c.locator(".files.icons .entry").first).to_be_visible()
+        c.get_by_role("button", name="List", exact=True).click()
+        expect(c.locator(".files.icons")).to_have_count(0)
         c.get_by_role("button", name="Recently changed files").click()
         expect(c.get_by_text("2 changed files, latest")).to_be_visible(timeout=10000)
         c.get_by_role("button", name="docs/").click()
         expect(c.get_by_text("Deleted", exact=True)).to_have_count(2)
-        c.locator(".item", has_text="report.txt").get_by_role("button", name="Versions").click()
+        c.get_by_role("button", name="report.txt").click()
         expect(c.locator(".version")).to_have_count(2)
         c.screenshot(path=f"{SHOTS}/versions.png", full_page=True)
         with c.expect_popup() as shown:
@@ -232,10 +252,10 @@ try:
         s.screenshot(path=f"{SHOTS}/old-backups.png", full_page=True)
         s.get_by_label("Delete old backups automatically").uncheck()
         s.get_by_role("button", name="Save", exact=True).click()
-        s.get_by_role("button", name="Quota", exact=True).click()
+        s.get_by_role("button", name="Quota and privacy").click()
         expect(s.get_by_label("Quota in GiB")).to_have_value("5")
         s.get_by_label("Quota in GiB").fill("0.5")
-        s.get_by_role("button", name="Save quota").click()
+        s.get_by_role("button", name="Save", exact=True).click()
         expect(s.get_by_text("Full: new backups have stopped")).to_be_visible()
         s.screenshot(path=f"{SHOTS}/server-full.png", full_page=True)
         # The client dies: everything below uses the server alone.
@@ -254,9 +274,9 @@ try:
         del problems[before:]
         s.get_by_role("button", name="Open backups").click()
         s.get_by_label("Backup from").select_option(index=1)  # the newest is Videos
-        expect(s.get_by_role("button", name="docs/")).to_be_visible()
+        expect(s.get_by_role("button", name="docs, folder")).to_be_visible()
         with s.expect_download() as d:
-            s.get_by_role("link", name="ZIP").click()
+            s.get_by_role("link", name="Download as ZIP").click()
         assert zipfile.is_zipfile(d.value.path())
         walk(s, "from-server")
         s.screenshot(path=f"{SHOTS}/server-restore.png", full_page=True)
@@ -279,6 +299,61 @@ try:
         walk(s, "from-readable")
         s.set_viewport_size({"width": 390, "height": 800})
         assert s.evaluate("document.documentElement.scrollWidth") <= 390, "server page scrolls sideways on a phone"
+        # Guided setup of two new machines: a server, and a friend's client. Then the client becomes a server as well.
+        os.makedirs(f"{t}/storage3")
+        for name, port in (("one", 9480), ("two", 9490)):
+            start("", port, HUB_DATA=f"{t}/{name}", HUB_SECOND_PORT=str(port + 1), HUB_STORE_PORT=str(port + 2), HUB_STORAGE=f"{t}/storage3", HUB_HOST_ROOT=f"{t}/host", HUB_TARGETS=f"{t}/targets")
+        one, two = page(9480, "one"), page(9490, "two")
+        before = len(problems)
+        expect(one.get_by_role("heading", name="What should this machine do?")).to_be_visible()
+        one.screenshot(path=f"{SHOTS}/setup-role.png")
+        one.get_by_role("button", name="Store backups for other machines").click()
+        expect(one.get_by_text("This is the system disk")).to_be_visible(timeout=20000)
+        one.screenshot(path=f"{SHOTS}/setup-disk.png")
+        one.get_by_role("button", name="Use this disk").click()
+        expect(one.get_by_label("This machine's address")).to_have_value("127.0.0.1", timeout=20000)
+        one.get_by_role("button", name="Continue").click()
+        expect(one.get_by_role("heading", name="Remote access")).to_be_visible()
+        one.get_by_role("button", name="Continue").click()
+        one.get_by_label("Name for the first client").fill("Friend")
+        one.get_by_label("Only accept encrypted backups").check()
+        one.get_by_role("button", name="Create pairing code").click()
+        pairing = one.locator("code").inner_text()
+        one.screenshot(path=f"{SHOTS}/setup-client.png")
+        one.get_by_role("button", name="Done").click()
+        expect(one.get_by_text("Ready for backups")).to_be_visible()
+        two.get_by_role("button", name="Back up this machine").click()
+        two.get_by_role("button", name="On this network").click(timeout=20000)
+        two.get_by_label("Pairing code").fill(pairing)
+        two.get_by_role("button", name="Pair", exact=True).click()
+        expect(two.get_by_role("heading", name="Save your recovery key")).to_be_visible(timeout=20000)
+        expect(two.get_by_role("button", name="Continue")).to_be_disabled()
+        two.screenshot(path=f"{SHOTS}/setup-key.png")
+        two.get_by_label("I have saved it").check()
+        two.get_by_role("button", name="Continue").click()
+        for _ in range(20):  # the client hears about the rule when it next checks in
+            if two.get_by_label("Storage", exact=True).locator("option").count() == 1:
+                break
+            two.wait_for_timeout(500)
+            two.reload()
+            expect(two.get_by_role("button", name="Save job")).to_be_visible()
+        assert two.get_by_label("Storage", exact=True).locator("option").all_inner_texts() == ["Encrypted, on the server"]
+        two.get_by_label("Name", exact=True).fill("Mine")
+        add(two, "docs")
+        two.get_by_role("button", name="Save job").click()
+        two.get_by_role("button", name="Back up now").click()
+        expect(two.get_by_text("Last run ok")).to_be_visible(timeout=20000)
+        two.get_by_role("button", name="Show what would be deleted").click()
+        expect(two.get_by_text("0 of 1 encrypted backups")).to_be_visible(timeout=15000)
+        two.screenshot(path=f"{SHOTS}/client-friend.png", full_page=True)
+        two.get_by_role("button", name="Add the server").click()
+        expect(two.get_by_role("link", name="Go to the server page")).to_have_attribute("href", "https://127.0.0.1:9491/", timeout=25000)
+        expect(two.locator("strong", has_text="Mine")).to_be_visible()
+        # The page asks while the machine starts again, so those requests may fail. Nothing else may.
+        assert all("Failed to load resource" in x for x in problems[before:]), problems[before:]
+        del problems[before:]
+        for pg in (one, two):
+            pg.close()
         # A server and a client on one machine, with a page each and a link between them.
         start("both", 9470, HUB_SECOND_PORT="9471", HUB_STORE_PORT="8201", HUB_STORAGE=f"{t}/storage2", HUB_HOST_ROOT=f"{t}/host", HUB_TARGETS=f"{t}/targets")
         for _ in range(100):

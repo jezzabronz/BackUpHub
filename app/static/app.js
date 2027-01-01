@@ -1,6 +1,6 @@
 "use strict";
 const main = document.getElementById("main"), notice = document.getElementById("notice");
-let timer;
+let timer, state;
 
 // Text always goes in as text, so odd file names can never become HTML.
 function el(tag, props = {}, ...kids) {
@@ -97,7 +97,7 @@ function signIn(state) {
     await start();
   }, "primary");
   pw.input.onkeydown = e => { if (e.key === "Enter") go.click(); };
-  main.replaceChildren(card(state.setup_needed ? "Set up this " + state.role : "Sign in", state.setup_needed ? code.node : null, pw.node, el("div", { className: "row" }, go)));
+  main.replaceChildren(card(state.setup_needed ? state.role === "new" ? "Welcome to BackUpHub" : "Set up this " + state.role : "Sign in", state.setup_needed ? code.node : null, pw.node, el("div", { className: "row" }, go)));
 }
 
 const step = (title, ...kids) => el("li", {}, el("strong", { textContent: title }), ...kids);
@@ -118,13 +118,13 @@ async function guidePage() {
       el("h3", { textContent: "A. Get a few files" }),
       el("ol", {}, step("Open the backups.", para("On the server page, choose Browse and restore beside the lost machine and enter its recovery key. Readable backups have their own Browse button with the job's name, and need no key.")),
         step("Pick a backup date.", para("The newest is first. Choose an older one if files were damaged or deleted before the last backup.")),
-        step("Download.", para("Files download as they are. Folders download as a ZIP, or as a TAR, which keeps Linux owners and permissions."))),
+        step("Download.", para("Click a file to download it as it is. Open a folder to download it as a ZIP, or as a TAR, which keeps Linux owners and permissions."))),
       el("h3", { textContent: "B. Restore to a disk or network share" }),
       para("Best for a large restore when the replacement machine is not ready yet."),
       el("ol", {}, step("Connect the disk to this server and mount it under /mnt.", para("Find its name first, then replace sdX1:"), code("lsblk -f\nsudo mkdir -p /mnt/recovery\nsudo mount /dev/sdX1 /mnt/recovery"),
           para("For a Windows or Samba share (needs the cifs-utils package):"), code("sudo mount -t cifs //ADDRESS/SHARE /mnt/recovery -o username=NAME")),
         step("Open the backups and choose a date, as in A."),
-        step("Choose Restore beside a folder.", para("Set the location to mnt and the folder to recovery/restored. To restore the whole backup, choose Restore everything instead.")),
+        step("Open the folder you need and choose Restore this folder.", para("Set the location to mnt and the folder to recovery/restored. To restore the whole backup, choose Restore everything before opening a folder.")),
         step("Wait for it to say Finished.", para("You can leave the page. The restore keeps running, but restarting this server stops it.")),
         step("Unmount before unplugging.", code("sudo umount /mnt/recovery")),
         para("Linux owners and permissions need a Linux filesystem such as ext4 or Btrfs. FAT, exFAT and most network shares cannot keep them.")),
@@ -140,7 +140,7 @@ async function guidePage() {
       para("In the backuphub folder on this server, reset only the login. Backups and clients are not affected. A new setup code appears in the log."),
       code("docker compose down\nsudo rm data/auth.db\ndocker compose up -d\ndocker logs backuphub"),
       el("h3", { textContent: "This server's system disk died too" }),
-      para("Connect the backup disks to any Linux machine, install BackUpHub there as a server and point it at the same storage folder. The old backups are listed as Found on disk. The recovery key opens them."),
+      para("Connect the backup disks to any Linux machine, install BackUpHub there, choose Store backups for other machines, and pick the same disk and folder. The old backups are listed as Found on disk. The recovery key opens them."),
       el("h3", { textContent: "Without BackUpHub at all" }),
       para("Readable backups are normal folders inside readable in the storage folder: one per machine, then one per job, then one per date. Copy out what you need."),
       para("Encrypted backups are standard restic repositories. Install restic and use the recovery key as the password. There is one folder per client inside the storage folder. Everything is under /host in the backup:"),
@@ -190,13 +190,13 @@ async function serverPage() {
   const s = await api("GET", "/server"), out = el("div");
   const addr = field("Address clients use to reach this server", { value: s.address || "", placeholder: "192.168.1.20" });
   const name = field("Name for the new client", { placeholder: "HomeServer" });
-  const list = el("div"), graphs = el("div", { className: "charts" }), quota = quotaField(), sharing = soft("");
+  const list = el("div"), graphs = el("div", { className: "charts" }), quota = quotaField(), only = onlyBox(false), sharing = soft("");
   const quotaPage = c => {
     clearInterval(timer);
-    const q = quotaField(c.quota);
-    main.replaceChildren(card("Quota for " + c.name, c.used !== null && para("It uses " + size(c.used) + " now."),
-      para("The client is warned at 90%. When the quota is full, its new backups stop and it is told why. Nothing is deleted."), ...q.node,
-      el("div", { className: "row" }, button("Save quota", async () => { await api("PUT", "/server/clients/" + c.id + "/quota", { quota: q.value() }); await serverPage(); }, "primary"), button("Back", serverPage))));
+    const q = quotaField(c.quota), only = onlyBox(!!c.encrypted_only);
+    main.replaceChildren(card("Quota and privacy for " + c.name, c.used !== null && para("It uses " + size(c.used) + " now."),
+      para("The client is warned at 90%. When the quota is full, its new backups stop and it is told why. Nothing is deleted."), ...q.node, only.node,
+      el("div", { className: "row" }, button("Save", async () => { await api("PUT", "/server/clients/" + c.id + "/quota", { quota: q.value(), encrypted_only: only.input.checked }); await serverPage(); }, "primary"), button("Back", serverPage))));
   };
   const draw = (d, u) => graphs.replaceChildren(usageChart("Whole backup disk", u.disk, d.disk_total, "Disk size"),
     ...d.clients.filter(c => c.used !== null).map(c => usageChart(c.name, u.clients[c.id] || [], c.quota, "Quota")));
@@ -208,23 +208,25 @@ async function serverPage() {
     return el("div", { className: "item" },
       el("div", {}, el("strong", { textContent: c.name }), soft(c.revoked ? "No longer connected. Its backups are still here." : "Last heard from: " + when(c.last_seen)),
         c.used === null ? soft("Measuring the space it uses") : c.quota ? meter(c.used, c.quota) : soft(size(c.used) + " used, no quota"),
+        !!c.encrypted_only && soft("Only encrypted backups accepted"), c.undo && soft("It deleted old encrypted backups on " + when(c.undo) + ". They can be put back for " + d.undo_days + " days."),
         (st || []).map(j => el("div", { className: j.failing ? "failed" : j.overdue ? "warning" : j.status, textContent: j.name + ": " + j.status + (j.overdue ? ", overdue" : "") + (j.message ? ". " + j.message : "") }))),
       el("div", { className: "row" }, c.encrypted && button("Browse and restore", async () => {
         try { await openClient(c); } catch (e) { if (e.status !== 423) throw e; unlockPage(c); }
       }), c.readable.map(b => button("Browse " + b.name, () => browse(b.name + " from " + c.name, "/server/sources/" + c.id + "." + b.id, serverPage, ["tar"]))), button("Replace this machine", async () => showCode(await api("POST", "/server/clients/" + c.id + "/replace"),
         "Paste this into the new machine, with the recovery key for " + c.name + ". The old machine is cut off when the code is used. It works once and expires in an hour.")),
-      button("Quota", () => quotaPage(c)), button("Old backups", () => keepPage(c)), !c.revoked && button("Revoke", async () => { if (confirm("Cut off " + c.name + "? Its existing backups stay on the disk.")) { await api("DELETE", "/server/clients/" + c.id); fill(await api("GET", "/server")); } })));
+      button("Quota and privacy", () => quotaPage(c)), c.undo && button("Put back deleted backups", async () => { if (confirm("Put back the encrypted backups that " + c.name + " deleted on " + when(c.undo) + "?")) { await api("POST", "/server/clients/" + c.id + "/undo"); fill(await api("GET", "/server")); } }), button("Old backups", () => keepPage(c)), !c.revoked && button("Revoke", async () => { if (confirm("Cut off " + c.name + "? Its existing backups stay on the disk.")) { await api("DELETE", "/server/clients/" + c.id); fill(await api("GET", "/server")); } })));
   }) : [soft("No clients yet. Create a pairing code to add one.")])); };
   fill(s);
   main.replaceChildren(
     card("Machine died? Start here", soft("Steps to get files back from this server, or move to a new machine."), el("div", { className: "row" }, button("Open the recovery guide", guidePage))),
     card("Clients", list),
-    card("Add a client", name.node, quota.node, soft("Old backups of a new client are deleted automatically, and deleted files after 6 months. Change this with Old backups, beside its name."), el("div", { className: "row" }, button("Create pairing code", async () => showCode(await api("POST", "/server/invites", { name: name.input.value.trim(), quota: quota.value() }),
+    card("Add a client", name.node, quota.node, only.node, soft("Old backups of a new client are deleted automatically, and deleted files after 6 months. Change this with Old backups, beside its name."), el("div", { className: "row" }, button("Create pairing code", async () => showCode(await api("POST", "/server/invites", { name: name.input.value.trim(), quota: quota.value(), encrypted_only: only.input.checked }),
       "Paste this into the client. It works once and expires in an hour."), "primary")), out),
-    card("Storage", meter(s.disk_total - s.disk_free, s.disk_total), sharing, graphs,
+    card("Storage", s.storage.problem && el("div", { className: "failed", textContent: s.storage.problem }), s.storage.chosen && soft("Kept in " + s.storage.name), s.storage.problem && state.guided && el("div", { className: "row" }, button("Choose a disk", async () => { const parts = await storageStep(); main.replaceChildren(card("Where should backups be kept?", ...parts.slice(0, -1), el("div", { className: "row" }, parts.at(-1), button("Back", serverPage)))); })),
+      s.disk_total > 0 && meter(s.disk_total - s.disk_free, s.disk_total), sharing, graphs,
       s.address && el("div", { className: s.store_running ? "ok" : "failed", textContent: s.store_running ? "Ready for backups" : "Storage service is not running" }),
       addr.node, el("div", { className: "row" }, button("Save address", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); await serverPage(); }))),
-    await tailnetCard("server", serverPage), await monitorCard(true));
+    await tailnetCard("server", serverPage), await monitorCard(true), ...[roleCard(state)].filter(Boolean));
   draw(s, await api("GET", "/server/usage"));
   timer = setInterval(async () => { try { fill(await api("GET", "/server")); } catch (e) { say(e.message); } }, 10000);
 }
@@ -267,7 +269,7 @@ async function keepPage(c) {
   };
   const turn = el("label", { className: "check" }, on, "Delete old backups automatically");
   main.replaceChildren(card("Old backups of " + c.name, soft("Deleted files stay in the trash can of each job, even after the last backup that held them has gone. Ages count back from the newest backup, so a machine that is switched off loses nothing."),
-    turn, ...Object.values(f).map(x => x.node).flat(), c.encrypted && soft("The server cannot open encrypted backups, so it cannot do this to them by itself. Choose Browse and restore, enter the recovery key, then Delete encrypted backups."), out,
+    turn, ...Object.values(f).map(x => x.node).flat(), c.encrypted && soft("The server cannot open encrypted backups, so it cannot do this to them by itself. The client can, under Old encrypted backups on its page. It uses these numbers. Or choose Browse and restore, enter the recovery key, then Delete encrypted backups."), out,
     el("div", { className: "row" }, button("Show what would be deleted", preview), button("Save", async () => {
       const v = value(), n = await preview();
       if (v.enabled && n && !confirm("Save, and delete these old backups now? This cannot be undone.")) return;
@@ -317,48 +319,84 @@ function scheduleEditor(s, clock) {
 }
 const OFF = { freq: "off", every: 6, time: "02:00", days: [] };
 
-// Folders on the left, the open folder on the right. Each root has its own load(path) and its own row(item, open).
+const KINDS = { image: "jpg jpeg png gif webp svg heic bmp tif tiff raw", video: "mp4 mkv mov avi webm m4v", audio: "mp3 flac wav ogg m4a aac", archive: "zip tar gz tgz xz 7z rar zst bz2", document: "pdf doc docx odt xls xlsx ods ppt pptx csv txt md", code: "js py sh yml yaml json html css conf ini xml c cpp go rs java php sql toml env log" };
+function icon(n) {
+  const ext = !n.dir && /[^.]\.([a-z0-9]{1,5})$/i.exec(n.name)?.[1].toLowerCase(), kind = n.dir ? "folder" : Object.keys(KINDS).find(k => KINDS[k].split(" ").includes(ext)) || "other";
+  const pic = svg("svg", { viewBox: "0 0 48 48", class: "icon " + kind, "aria-hidden": "true" });
+  if (n.dir) pic.append(svg("path", { class: "back", d: "M4 11a3 3 0 0 1 3-3h11l5 5h18a3 3 0 0 1 3 3v22a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3z" }), svg("path", { class: "front", d: "M4 19h40v19a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3z" }));
+  else pic.append(svg("path", { class: "sheet", d: "M10 4h19l10 10v27a3 3 0 0 1-3 3H10a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z" }), svg("path", { class: "fold", d: "M29 4l10 10H29z" }), svg("rect", { class: "band", x: 3, y: 25, width: 32, height: 13, rx: 2 }), svg("text", { x: 19, y: 35, "text-anchor": "middle" }, (ext || "file").toUpperCase().slice(0, 4)));
+  return pic;
+}
+const modified = n => n.mtime ? when(typeof n.mtime === "string" ? Date.parse(n.mtime) / 1000 : n.mtime) : "";
+// Folders on the left, the open folder on the right, and below it what can be done with the file that was clicked, or else
+// with the open folder. Each root has its own load(path) and actions(item). An item in the top folder has the path "/".
 function explorer(roots) {
-  const tree = el("ul", { className: "tree" }), list = el("div", { className: "files" }), crumbs = el("div", { className: "crumbs" }), nodes = new Map();
-  let asked = 0, now = [null, "/"];
+  const tree = el("ul", { className: "tree" }), list = el("div", { className: "files" }), crumbs = el("div", { className: "crumbs" }), chosen = el("div", { className: "chosen" }), nodes = new Map(), known = new Map();
+  let asked = 0, now = [null, "/"], view = "list";
+  try { view = localStorage.getItem("files") === "icons" ? "icons" : "list"; } catch { /* not allowed in this browser */ }
   const key = (root, path) => roots.indexOf(root) + path, up = path => path.replace(/\/[^/]+$/, "") || "/";
+  const views = [["list", "List"], ["icons", "Icons"]].map(([v, text]) => button(text, () => setView(v)));
+  function setView(v) {
+    view = v;
+    try { localStorage.setItem("files", v); } catch { /* it is only forgotten */ }
+    list.classList.toggle("icons", v === "icons");
+    views.forEach((b, i) => b.setAttribute("aria-pressed", v === ["list", "icons"][i]));
+  }
+  setView(view);
   function node(root, path, name) {
     const kids = el("ul", { hidden: true }), twist = el("button", { type: "button", className: "twist", textContent: "\u25b8" }), label = button(name, () => open(root, path), "link");
     const n = { kids, label, loaded: false, show(folders) {
       n.loaded = true;
-      const known = new Set(folders.map(f => f.path));
-      for (const k of [...kids.children]) if (!known.has(k.dataset.path)) { nodes.delete(key(root, k.dataset.path)); k.remove(); }
+      const here = new Set(folders.map(f => f.path));
+      for (const k of [...kids.children]) if (!here.has(k.dataset.path)) { nodes.delete(key(root, k.dataset.path)); k.remove(); }
       folders.forEach((f, i) => { const old = nodes.get(key(root, f.path)), li = old ? old.li : node(root, f.path, f.name).li; if (kids.children[i] !== li) kids.insertBefore(li, kids.children[i] || null); });
       twist.style.visibility = folders.length ? "" : "hidden";
     }, expand(on) { kids.hidden = !on; twist.textContent = on ? "\u25be" : "\u25b8"; twist.setAttribute("aria-expanded", on); } };
     twist.setAttribute("aria-label", "Folders in " + name); n.expand(false);
     twist.onclick = async () => {
-      try { if (kids.hidden && !n.loaded) n.show((await root.load(path)).filter(x => x.dir)); n.expand(kids.hidden); } catch (e) { say(e.message); }
+      try { if (kids.hidden && !n.loaded) n.show((await load(root, path)).filter(x => x.dir)); n.expand(kids.hidden); } catch (e) { say(e.message); }
     };
     n.li = el("li", {}, el("div", { className: "branch" }, twist, label), kids);
     n.li.dataset.path = path;
     nodes.set(key(root, path), n);
     return n;
   }
+  async function load(root, path) {
+    const items = await root.load(path);
+    items.forEach(n => known.set(key(root, n.path), n));
+    return items;
+  }
+  function choose(root, n, entry) {
+    for (const e of list.querySelectorAll("[aria-pressed=true]")) e.setAttribute("aria-pressed", false);
+    entry?.setAttribute("aria-pressed", true);
+    const about = [root.about?.(n), !n.dir && size(n.size), !n.dir && modified(n) && "modified " + modified(n)].filter(Boolean).join(", "), actions = root.actions(n);
+    chosen.replaceChildren(el("div", {}, el("strong", { textContent: n.path === "/" ? root.name : n.name }), soft(about || (n.dir ? n.path === "/" ? root.note || "" : "This folder" : ""))), el("div", { className: "row" }, actions));
+  }
   async function open(root, path) {
     const mine = ++asked, wait = setTimeout(() => list.replaceChildren(soft("Loading...")), 400);
     let items;
-    try { items = await root.load(path); } finally { clearTimeout(wait); }
+    try { items = await load(root, path); } finally { clearTimeout(wait); }
     if (mine !== asked) return;
     now = [root, path];
-    const here = nodes.get(key(root, path));
+    const here = nodes.get(key(root, path)), folder = known.get(key(root, path)) || { path, dir: true, name: path.split("/").pop() };
     if (here) { here.show(items.filter(x => x.dir)); here.expand(true); }
     for (let p = up(path); path !== "/" ; p = up(p)) { nodes.get(key(root, p))?.expand(true); if (p === "/") break; }
     nodes.forEach(n => n.label.toggleAttribute("aria-current", n === here));
     const parts = path.split("/").filter(Boolean);
-    crumbs.replaceChildren(...[path !== "/" && button("Up one level", () => open(root, up(path))), button(root.name, () => open(root, "/"), "link"),
-      parts.map((p, i) => [" / ", button(p, () => open(root, "/" + parts.slice(0, i + 1).join("/")), "link")])].flat(3).filter(Boolean));
-    const rows = items.map(n => el("div", { className: "item" }, ...root.row(n, () => open(root, n.path))));
-    list.replaceChildren(...(root.note ? [soft(root.note)] : []), ...(rows.length ? rows : [soft(root.empty || "This folder is empty.")]));
+    crumbs.replaceChildren(el("div", {}, ...[path !== "/" && button("Up one level", () => open(root, up(path))), button(root.name, () => open(root, "/"), "link"),
+      parts.map((p, i) => [" / ", button(p, () => open(root, "/" + parts.slice(0, i + 1).join("/")), "link")])].flat(3).filter(Boolean)), el("div", { className: "views", role: "group", ariaLabel: "View" }, views));
+    const entries = items.map(n => {
+      const e = el("button", { type: "button", className: "entry", title: n.name }, icon(n), el("span", { className: "name", textContent: n.name }), !n.dir && el("span", { className: "detail", textContent: modified(n) }), !n.dir && el("span", { className: "detail size", textContent: n.size === undefined ? "" : size(n.size) }));
+      if (n.dir) { e.onclick = () => open(root, n.path).catch(x => say(x.message)); e.setAttribute("aria-label", n.name + ", folder"); }
+      else { e.setAttribute("aria-pressed", false); e.onclick = () => e.getAttribute("aria-pressed") === "true" ? choose(root, folder) : choose(root, n, e); }
+      return e;
+    });
+    list.replaceChildren(...(entries.length ? entries : [soft(root.empty || "This folder is empty.")]));
     list.scrollTop = 0;
+    choose(root, folder);
   }
   tree.append(...roots.map(r => node(r, "/", r.name).li));
-  return { node: el("div", { className: "explorer" }, el("nav", { ariaLabel: "Folders" }, tree), el("div", { className: "pane" }, crumbs, list)),
+  return { node: el("div", { className: "explorer" }, el("nav", { ariaLabel: "Folders" }, tree), el("div", { className: "pane" }, crumbs, list, chosen)),
     open: (i = 0, path = "/") => open(roots[i], path),
     // The same place in another backup, or the top if it is not there.
     async reload() {
@@ -367,16 +405,15 @@ function explorer(roots) {
       try { await open(root, path); } catch { await open(root, "/"); }
     } };
 }
-const nameOf = (n, open) => el("div", {}, n.dir ? button(n.name + "/", open, "link") : el("div", { textContent: n.name }), (n.size || n.mtime) && !n.dir ? soft([size(n.size), n.mtime && "modified " + when(typeof n.mtime === "string" ? Date.parse(n.mtime) / 1000 : n.mtime)].filter(Boolean).join(", ")) : null);
 
 function hostPicker(chosen) {
   const picked = el("div");
-  const showPicked = () => picked.replaceChildren(...[...chosen].map(p => el("div", { className: "item" }, el("div", { textContent: p }), button("Remove", () => { chosen.delete(p); showPicked(); }))));
-  const files = explorer([{ name: "This machine", load: path => api("GET", "/client/files?path=" + encodeURIComponent(path)),
-    row: (n, open) => [nameOf(n, open), button("Add", () => { chosen.add(n.path); showPicked(); })] }]);
+  const showPicked = () => picked.replaceChildren(...(chosen.size ? [...chosen].map(p => el("div", { className: "item" }, el("div", { textContent: p }), button("Remove", () => { chosen.delete(p); showPicked(); }))) : [soft("Nothing yet. Open a folder above, or click a file, then choose Add.")]));
+  const files = explorer([{ name: "This machine", note: "Open a folder, or click a file, to add it", load: path => api("GET", "/client/files?path=" + encodeURIComponent(path)),
+    actions: n => n.path === "/" ? [] : [button(n.dir ? "Add this folder" : "Add this file", () => { chosen.add(n.path); showPicked(); }, "primary")] }]);
   showPicked();
   files.open().catch(e => say(e.message));
-  return [files.node, soft("Chosen:"), picked];
+  return [files.node, el("h3", { textContent: "To back up" }), picked];
 }
 
 async function browse(title, src, back, archives, extra) {
@@ -415,14 +452,15 @@ async function browse(title, src, back, archives, extra) {
   }
   const at = async url => (await api("GET", url)).map(n => ({ ...n, dir: n.type === "dir" }));
   const files = explorer([
-    { name: "Backup", load: path => at(base() + "/files?path=" + encodeURIComponent(path)), row: (n, open) => [nameOf(n, open),
-      el("div", { className: "row" }, n.type === "file" && [n.view && show(base(), n.path), link(n, "Download"), button("Versions", () => versions(n.path))], n.dir && archives.map(a => link(n, a.toUpperCase(), a)), button("Restore", () => askRestore(n.path)))] },
-    { name: "Trash can", empty: "No deleted files here.", note: "Files that were in an earlier backup and have since been deleted, from every date.",
-      load: path => at(src + "/trash?path=" + encodeURIComponent(path)), row(n, open) {
-        const from = src + "/" + n.snapshot, get = more => "/api" + from + "/download?path=" + encodeURIComponent(n.path) + more, name = nameOf(n, open);
-        name.append(soft((n.dir ? "Last deletion found " : "Deletion found ") + when(n.deleted)));
-        return [name, el("div", { className: "row" }, n.type === "file" && [n.view && show(from, n.path), el("a", { href: get(""), textContent: "Download" })], n.dir && n.snapshot && archives.includes("tar") && el("a", { href: get("&archive=tar"), textContent: "TAR" }),
-          n.snapshot && button("Restore", () => askRestore(n.path, from)))];
+    { name: "Backup", note: "Everything in this backup", load: path => at(base() + "/files?path=" + encodeURIComponent(path)), actions: n => n.dir
+      ? [button(n.path === "/" ? "Restore everything" : "Restore this folder", () => askRestore(n.path), "primary"), archives.map(a => link(n, "Download as " + a.toUpperCase(), a))]
+      : [button("Restore", () => askRestore(n.path), "primary"), n.view && show(base(), n.path), link(n, "Download"), button("Older versions", () => versions(n.path))] },
+    { name: "Trash can", empty: "No deleted files here.", note: "Files that were in an earlier backup and have since been deleted",
+      about: n => n.deleted && (n.dir ? "last deletion found " : "deletion found ") + when(n.deleted), load: path => at(src + "/trash?path=" + encodeURIComponent(path)), actions(n) {
+        if (!n.snapshot) return [];
+        const from = src + "/" + n.snapshot, get = more => "/api" + from + "/download?path=" + encodeURIComponent(n.path) + more;
+        return [button(n.dir ? "Restore this folder" : "Restore", () => askRestore(n.path, from), "primary"), n.type === "file" && [n.view && show(from, n.path), el("a", { href: get(""), textContent: "Download" })],
+          n.dir && archives.includes("tar") && el("a", { href: get("&archive=tar"), textContent: "Download as TAR" })];
       } }]);
   pick.input.onchange = () => { ask.replaceChildren(); files.reload().catch(e => say(e.message)); };
   // Recently changed files, folder by folder.
@@ -444,13 +482,12 @@ async function browse(title, src, back, archives, extra) {
     changed.replaceChildren(...[up, ...d.folders.map(f => el("div", { className: "item" },
       el("div", {}, button(f.name + "/", () => { search.input.value = ""; return openChanges(f.path); }, "link"), soft(count(f.count) + ", latest " + when(f.time))))),
       ...d.files.map(f => el("div", { className: "item" },
-        el("div", {}, el("div", { textContent: f.name }), el("div", { className: "soft" }, el("span", { className: "tag " + f.what, textContent: { replaced: "Replaced", deleted: "Deleted", new: "New" }[f.what] }), " in the backup from " + when(f.time) + (f.times > 1 ? ". Changed " + f.times + " times" : ""))),
-        el("div", { className: "row" }, button("Versions", () => versions(f.path)))))].filter(Boolean));
+        el("div", {}, button(f.name, () => versions(f.path), "link"), el("div", { className: "soft" }, el("span", { className: "tag " + f.what, textContent: { replaced: "Replaced", deleted: "Deleted", new: "New" }[f.what] }), " in the backup from " + when(f.time) + (f.times > 1 ? ". Changed " + f.times + " times" : "")))))].filter(Boolean));
     note.textContent = !d.compared ? "There are not two backups to compare in this time." : (d.folders.length || d.files.length ? "Compared " + (d.compared + 1) + " backups." : "No matching changes in this time.") + (d.more ? " " + d.more + " more files are not shown. Search by name to find them." : "");
   }
   const again = () => openChanges(folder).catch(e => say(e.message));
   days.input.onchange = fresh.onchange = search.input.onchange = again;
-  const byDate = el("div", {}, ...pick.node, files.node, el("div", { className: "row" }, button("Restore everything", () => askRestore("/"))));
+  const byDate = el("div", {}, ...pick.node, files.node);
   const byChange = el("div", { hidden: true }, ...days.node, ...search.node, el("label", { className: "check" }, fresh, "Also show new files"), note, changedHere, changed);
   const tabs = [["Browse by date", byDate], ["Recently changed files", byChange]].map(([text, view]) => button(text, async () => {
     byDate.hidden = view !== byDate; byChange.hidden = view !== byChange;
@@ -464,14 +501,14 @@ async function browse(title, src, back, archives, extra) {
   if (snaps.length) { await files.open(); await poll(); timer = setInterval(() => poll().catch(e => say(e.message)), 2000); }
 }
 
-function jobForm(j, clock) {
+function jobForm(j, clock, encryptedOnly) {
   if (j.kind === "copies") {
     const name = field("Name", { value: j.name }), sched = scheduleEditor(j.schedule, clock);
     return { node: [...name.node, ...sched.node], value: () => ({ name: name.input.value.trim(), kind: "copies", paths: [], excludes: [], schedule: sched.value() }) };
   }
   const chosen = new Set(j.paths), name = field("Name", { placeholder: "Photos", value: j.name }), kind = field("Storage", {}, "select");
   const ex = field("Leave out (one pattern per line)", { rows: 3, placeholder: "cache", value: j.excludes.join("\n") }, "textarea"), sched = scheduleEditor(j.schedule, clock);
-  kind.input.append(el("option", { value: "encrypted", textContent: "Encrypted, on the server" }), el("option", { value: "readable", textContent: "Readable, on the server" }));
+  kind.input.append(el("option", { value: "encrypted", textContent: "Encrypted, on the server" }), ...(encryptedOnly && j.kind !== "readable" ? [] : [el("option", { value: "readable", textContent: "Readable, on the server" })]));
   kind.input.value = j.kind;
   const old = el("input", { type: "checkbox", checked: true }), convert = el("div", {}, el("label", { className: "check" }, old, "Also unencrypt the backups already made"),
     soft("The next backup starts with this. It sends your recovery key to the server, which uses it once and does not keep it. The encrypted copies stay until you delete them on the server's page."));
@@ -484,9 +521,9 @@ function jobForm(j, clock) {
       return { name: name.input.value.trim(), kind: kind.input.value, paths: [...chosen], excludes: ex.input.value.split("\n").map(x => x.trim()).filter(Boolean), schedule: sched.value(), unencrypt: !convert.hidden && old.checked };
     } };
 }
-function editPage(j, clock) {
+function editPage(j, clock, encryptedOnly) {
   clearInterval(timer);
-  const form = jobForm(j, clock);
+  const form = jobForm(j, clock, encryptedOnly);
   main.replaceChildren(card("Edit " + j.name, ...form.node, el("div", { className: "row" },
     button("Save changes", async () => { await api("PUT", "/client/jobs/" + j.id, form.value()); await clientPage(); }, "primary"), button("Back", clientPage),
     button("Delete job", async () => {
@@ -551,14 +588,14 @@ async function clientPage() {
       const r = last[j.id];
       return el("div", { className: "item" }, el("div", {}, el("strong", { textContent: j.name }), soft((j.kind === "readable" ? "Readable, on the server: " : j.kind === "copies" ? "Newest backup of every job on this server" : j.kind === "encrypted" ? "Encrypted, on the server: " : "No longer supported: ") + j.paths.join(", ")), soft(describe(j.schedule) + (j.next ? ". Next: " + when(j.next) : "")),
         r ? el("div", { className: r.status, textContent: r.status === "running" ? "Running" : "Last run " + r.status + ", " + when(r.finished) }) : soft("Never run")),
-        el("div", { className: "row" }, button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Edit", () => editPage(j, d.clock)), button("Browse and restore", () => j.kind === "copies" ? allBackups() : browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "encrypted" ? ["zip", "tar"] : ["tar"]))));
+        el("div", { className: "row" }, button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Edit", () => editPage(j, d.clock, d.encrypted_only)), button("Browse and restore", () => j.kind === "copies" ? allBackups() : browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "encrypted" ? ["zip", "tar"] : ["tar"]))));
     }) : [soft("No backup jobs yet. Add one below.")]));
     runs.replaceChildren(...(d.runs.length ? d.runs.slice(0, 15).map(r => el("div", { className: "item" }, el("div", {}, names[r.job] || "Job " + r.job, soft(when(r.started)), r.message && soft(r.message)), el("span", { className: r.status, textContent: r.status }))) : [soft("Nothing has run yet.")]));
   };
   fill(s);
   await watch();
   const pairCode = field("Pairing code from the server", { rows: 3 }, "textarea");
-  const recovery = field("Recovery key (only when replacing a lost machine)", { type: "password", autocomplete: "off" }), form = jobForm({ name: "", kind: "encrypted", paths: [], excludes: [], schedule: OFF }, s.clock);
+  const recovery = field("Recovery key (only when replacing a lost machine)", { type: "password", autocomplete: "off" }), form = jobForm({ name: "", kind: "encrypted", paths: [], excludes: [], schedule: OFF }, s.clock, s.encrypted_only);
   const copying = jobForm({ name: "Copy of this server's backups", kind: "copies", schedule: { ...OFF, freq: "daily", time: "04:00" } }, s.clock);
   const copyCard = s.has_server && s.server && !s.jobs.some(j => j.kind === "copies") ? [card("Copy this server's backups to the other server",
     soft("Sends the newest backup of every job that other machines keep here. The other server keeps its own dated history of them. Readable backups can be read there too. Encrypted ones stay encrypted."), ...copying.node,
@@ -567,7 +604,7 @@ async function clientPage() {
     ? card("Server", el("div", { className: "ok", textContent: "Paired with " + s.server.host + (s.server.via === "tailscale" ? ", through Tailscale" : "") }), el("div", { className: "row" }, button("Browse all backups", allBackups), button("Show recovery key", async () => showKey((await api("GET", "/client/recovery-key")).recovery_key))), keyOut)
     : card("Pair with a server", pairCode.node, recovery.node, el("div", { className: "row" }, button("Pair", async () => { const r = await api("POST", "/client/pair", { code: pairCode.input.value, recovery_key: recovery.input.value }); await clientPage(); main.prepend(card("Recovery key", soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: r.recovery_key }))); }, "primary")));
   main.replaceChildren(live.node, card("Backup jobs", trouble, jobs), ...(s.server ? [card("Your storage", space, graph)] : []), pairing, ...copyCard,
-    card("Add a job", ...form.node, el("div", { className: "row" }, button("Save job", async () => { await api("POST", "/client/jobs", form.value()); await clientPage(); }, "primary"))), card("History", runs), await tailnetCard("client", clientPage), await monitorCard());
+    Object.assign(card("Add a job", ...form.node, el("div", { className: "row" }, button("Save job", async () => { await api("POST", "/client/jobs", form.value()); await clientPage(); }, "primary"))), { id: "add-job" }), ...(s.server && s.jobs.some(j => j.kind === "encrypted") ? [oldCard(s)] : []), card("History", runs), await tailnetCard("client", clientPage), await monitorCard(), ...[roleCard(state)].filter(Boolean));
   // Fetched after the page is up, because the server may be slow or away.
   if (s.server) api("GET", "/client/usage").then(u => graph.replaceChildren(usageChart("Space used", u, s.storage && s.storage.quota ? s.storage.total : 0, "Quota"))).catch(() => {});
   let tick = 0, waiting = false;
@@ -578,16 +615,127 @@ async function clientPage() {
   }, 1000);
 }
 
+// The first visit, one question at a time. Everything here can also be done later on the normal page.
+let later = false;
+const ROLES = [["client", "Back up this machine", "Its files go to a backup server on another machine."], ["server", "Store backups for other machines", "This machine has the disk that the backups are kept on."],
+  ["both", "Both", "It stores backups for others, and backs itself up to another server. You get a page for each, with the same password."]];
+// The machine's page goes away for a moment while it starts again.
+async function restarted(ready) {
+  clearInterval(timer);
+  main.replaceChildren(card("One moment", soft("BackUpHub is starting again with your choice.")));
+  for (let i = 0; i < 90; i++) {
+    await new Promise(done => setTimeout(done, 700));
+    try { if (await ready()) return start(); } catch { /* not back yet */ }
+  }
+  throw new Error("It is taking longer than expected. Reload this page in a minute");
+}
+function rolePage() {
+  main.replaceChildren(card("What should this machine do?", soft("You can add the other one later."), el("div", { className: "choices" }, ROLES.map(([role, title, about]) => {
+    const b = button("", async () => { await api("POST", "/role", { role }); await restarted(async () => (await api("GET", "/state")).role !== "new"); }, "choice");
+    b.append(el("strong", { textContent: title }), soft(about));
+    return b;
+  }))));
+}
+function stepCard(title, number, of, next, ...kids) {
+  main.replaceChildren(card(title, soft("Step " + number + " of " + of), ...kids, el("div", { className: "row" }, next, button("Finish later", async () => { later = true; await start(); }))));
+  scrollTo(0, 0);
+}
+async function storageStep() {
+  const disks = await api("GET", "/server/storage"), folder = field("Folder on that disk", { value: "backuphub" }), about = el("div");
+  const radios = disks.map(d => el("input", { type: "radio", name: "disk", value: d.id }));
+  const best = Math.max(0, disks.findIndex(d => d.found) >= 0 ? disks.findIndex(d => d.found) : disks.findIndex(d => !d.system));
+  const pick = () => { const d = disks[radios.findIndex(r => r.checked)];
+    folder.input.parentElement.hidden = !d.folder;
+    about.replaceChildren(...[d.found && el("div", { className: "ok", textContent: "There are BackUpHub backups here already. They will be kept and used." }), d.system && el("div", { className: "warning", textContent: "This is the system disk. If it fills up, this machine can stop working, and if it dies, the backups go with it. Another disk is better." })].filter(Boolean)); };
+  const where = el("div", {}, ...folder.node);
+  radios.forEach(r => { r.onchange = pick; });
+  radios[best].checked = true; pick();
+  return [el("fieldset", {}, el("legend", { textContent: "Disk" }), disks.map((d, i) => el("label", { className: "check disk" }, radios[i], el("span", {}, el("strong", { textContent: d.name }), soft(size(d.free) + " free of " + size(d.total) + (d.system ? ", system disk" : "")))))), about, where,
+    el("details", {}, el("summary", { textContent: "My disk is not here" }), para("Disks mounted under /mnt or /media are listed. For one somewhere else, put its folder in a file called .env beside docker-compose.yml, then run docker compose up -d and reload this page:"), code("STORAGE_PATH=/path/to/backup-disk/backuphub")),
+    button("Use this disk", async () => {
+      await api("POST", "/server/storage", { disk: radios.find(r => r.checked).value, folder: folder.input.value.trim() });
+      await restarted(async () => !(await api("GET", "/server")).storage.problem);
+    }, "primary")];
+}
+async function serverSetup(s, at) {
+  const go = n => serverSetup(s, n);
+  if (!s.storage.chosen) { const parts = await storageStep(); return stepCard("Where should backups be kept?", 1, 4, parts.pop(), ...parts); }
+  if (!s.address) {
+    const addr = field("This machine's address", { value: location.hostname });
+    return stepCard("How do other machines reach this one?", 2, 4, button("Continue", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); s = await api("GET", "/server"); await serverSetup(s, 3); }, "primary"),
+      para("Use an address that stays the same. It cannot be changed while clients are connected."), ...addr.node);
+  }
+  if (at !== 4) { stepCard("Will any machine connect from another network?", 3, 4, button("Continue", () => go(4), "primary"), para("For a machine in another house, connect this server to Tailscale. If every machine is on this network, continue.")); main.append(await tailnetCard("server", () => go(3))); return; }
+  const name = field("Name for the first client", { placeholder: "Laptop" }), quota = quotaField(), only = onlyBox(false), out = el("div");
+  stepCard("Connect the first machine", 4, 4, button("Done", async () => { later = true; await start(); }), para("Install BackUpHub on the machine to back up, choose Back up this machine, and paste this code there."), ...name.node, ...quota.node, only.node,
+    el("div", { className: "row" }, button("Create pairing code", async () => { const r = await api("POST", "/server/invites", { name: name.input.value.trim(), quota: quota.value(), encrypted_only: only.input.checked }); out.replaceChildren(soft("It works once and expires in an hour."), code(r.code)); }, "primary")), out);
+}
+async function clientSetup(s, at = 1) {
+  const go = n => clientSetup(s, n);
+  if (at === 1) return stepCard("Where is your backup server?", 1, 4, null, el("div", { className: "choices" }, [["On this network", "In the same building, or already reachable from here.", 3], ["On another network", "Somewhere else, such as a friend's house.", 2]].map(([title, about, to]) => {
+    const b = button("", () => go(to), "choice"); b.append(el("strong", { textContent: title }), soft(about)); return b; })));
+  if (at === 2) { stepCard("Connect to Tailscale", 2, 4, button("Continue", () => go(3), "primary"), para("This links the two networks without opening ports on a router. Whoever runs the server can send you the key to paste below.")); main.append(await tailnetCard("client", () => go(2))); return; }
+  if (at === 3) {
+    const paste = field("Pairing code from the server", { rows: 3 }, "textarea"), old = field("Recovery key (only when replacing a lost machine)", { type: "password", autocomplete: "off" });
+    return stepCard("Connect to the server", 3, 4, button("Pair", async () => keyStep((await api("POST", "/client/pair", { code: paste.input.value, recovery_key: old.input.value })).recovery_key), "primary"),
+      para("On the server's page, add a client to get this code."), ...paste.node, el("details", {}, el("summary", { textContent: "This replaces a machine that was lost" }), ...old.node));
+  }
+}
+function keyStep(key) {
+  const saved = el("input", { type: "checkbox" }), next = button("Continue", async () => { later = true; await start(); document.getElementById("add-job")?.scrollIntoView(); }, "primary");
+  next.disabled = true;
+  saved.onchange = () => { next.disabled = !saved.checked; };
+  main.replaceChildren(card("Save your recovery key", soft("Step 4 of 4"), para("If this machine is lost, this key is the only way to open its encrypted backups. Nobody can recover it for you, not even whoever runs the server. Keep it in a password manager and on paper."), code(key),
+    el("label", { className: "check" }, saved, "I have saved it somewhere other than this machine"), el("div", { className: "row" }, next)));
+}
+function onlyBox(on) {
+  const input = el("input", { type: "checkbox", checked: on });
+  return { input, node: el("div", {}, el("label", { className: "check" }, input, "Only accept encrypted backups"), soft("For someone else's machine. You will not be able to see their files, even by mistake.")) };
+}
+// Doing the other job as well.
+function roleCard(state) {
+  if (!state.guided || state.other_port) return null;
+  const server = state.role === "server";
+  return card(server ? "Back up this machine too" : "Store backups for other machines too", soft((server ? "Adds a client page, which backs this machine up to another server." : "Adds a server page, where other machines can send their backups.") + " It gets a page of its own with the same password. Nothing here changes."),
+    el("div", { className: "row" }, button(server ? "Add the client" : "Add the server", async () => { await api("POST", "/role", { role: "both" }); await restarted(async () => (await api("GET", "/state")).other_port); })));
+}
+// Old encrypted backups can only be deleted from here, because only this machine has the key.
+function oldCard(s) {
+  const out = el("div", { role: "status" }), auto = el("input", { type: "checkbox", checked: s.thin.auto }), t = s.thin;
+  if (t.at) out.replaceChildren(t.error ? el("div", { className: "failed", textContent: "Last try, " + when(t.at) + ", failed: " + t.error }) : soft("Last deleted " + t.count + " old backups on " + when(t.at)));
+  auto.onchange = () => api("PUT", "/client/old", { auto: auto.checked }).catch(e => say(e.message));
+  return card("Old encrypted backups", soft("The server cannot open these, so it cannot remove old ones by itself. This machine can, without giving anyone your recovery key."),
+    el("label", { className: "check" }, auto, "Delete old encrypted backups automatically"), out, el("div", { className: "row" }, button("Show what would be deleted", async () => {
+      const o = await api("GET", "/client/old"), wait = o.next && o.next * 1000 > Date.now();
+      out.replaceChildren(...[el("div", { textContent: o.old + " of " + o.total + " encrypted backups are older than the server needs to keep." }), !o.enabled && el("div", { className: "warning", textContent: "Deleting old backups is turned off on the server." }), wait && soft("The next time they can be deleted is " + when(o.next) + "."),
+        o.old && o.enabled && !wait && el("div", { className: "row" }, button("Delete these now", async () => {
+          if (!confirm("Delete " + o.old + " old encrypted backups? For " + o.days + " days, whoever runs the server can still put them back.")) return;
+          await api("POST", "/client/old/delete");
+          out.replaceChildren(soft("Deleting. This can take a while, and you can leave this page."));
+          const check = setInterval(async () => { if (!out.isConnected) return clearInterval(check);
+            try { const n = await api("GET", "/client"); if (!n.thin.running) { clearInterval(check); out.replaceWith(oldCard(n).querySelector("[role=status]")); } } catch { /* try again */ } }, 2000);
+        }, "primary"))].filter(Boolean));
+    })));
+}
+
 async function start() {
   clearInterval(timer);
-  const state = await api("GET", "/state"), out = document.getElementById("logout");
-  document.getElementById("role").textContent = state.role === "server" ? "Server" : "Client";
+  state = await api("GET", "/state");
+  const out = document.getElementById("logout");
+  document.getElementById("role").textContent = { server: "Server", client: "Client" }[state.role] || "";
   document.getElementById("version").textContent = state.version ? "v" + state.version : "";
   out.hidden = !state.signed_in;
   const other = document.getElementById("other");
   other.hidden = !state.other_port;
   if (state.other_port) { other.href = "https://" + location.hostname + ":" + state.other_port + "/"; other.textContent = "Go to the " + (state.role === "server" ? "client" : "server") + " page"; }
   out.onclick = async () => { await api("POST", "/logout").catch(() => {}); start(); };
-  if (!state.signed_in) signIn(state); else if (state.role === "server") await serverPage(); else await clientPage();
+  if (!state.signed_in) return signIn(state);
+  if (state.role === "new") return rolePage();
+  if (state.guided && !later) {
+    const s = await api("GET", state.role === "server" ? "/server" : "/client");
+    if (state.role === "server" && !s.clients.length && (!s.storage.chosen || !s.address)) return serverSetup(s);
+    if (state.role === "client" && !s.server && !s.jobs.length) return clientSetup(s);
+  }
+  await (state.role === "server" ? serverPage() : clientPage());
 }
 start().catch(e => say(e.message));

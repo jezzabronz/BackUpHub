@@ -1,12 +1,12 @@
 """Server role: approves clients and stores their backups."""
 import asyncio
 import base64
-import datetime
 import hashlib
 import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import threading
 import time
@@ -15,13 +15,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import certs, convert, monitor, tunnel, usage
+from . import certs, convert, monitor, thin, tunnel, usage
 from .tailnet import Tailnet
 from .browser import Browser, chunks, guarded
-from .core import DB, digest
+from .core import DB, GUIDED, digest, restart
 from .encrypted import Restic
 from .readable import IN_TRASH, Readable
-from .retention import Keep, expired
+from .retention import Keep, expired, old_snapshots
+from .storage import Place, StorageError
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS invites(secret TEXT PRIMARY KEY, name TEXT, expires REAL, client TEXT);
@@ -38,8 +39,18 @@ class Quota(BaseModel):
     quota: int | None = Field(default=None, ge=1 << 20, le=1 << 60)  # bytes, or None for no limit
 
 
+class Limits(Quota):
+    encrypted_only: bool | None = None  # None leaves it as it is
+
+
 class Invite(Quota):
     name: str = Field(min_length=1, max_length=60)
+    encrypted_only: bool = False
+
+
+class Choice(BaseModel):
+    disk: str = Field(max_length=1000)
+    folder: str = Field(default="backuphub", max_length=300)
 
 
 class Unlock(BaseModel):
@@ -73,6 +84,9 @@ class Delete(BaseModel):
     snapshots: list[str] = Field(min_length=1, max_length=10000)
 
 
+ENCRYPTED_ONLY = "The server only accepts encrypted backups from this machine. Change the job's storage to Encrypted"
+
+
 class Report(BaseModel):
     jobs: list[JobStatus] = Field(max_length=200)
 
@@ -80,15 +94,15 @@ class Report(BaseModel):
 class Store:
     """Runs rest-server in append-only mode, so clients can add backups but never delete them."""
 
-    def __init__(self, db, data, storage, port):
-        self.db, self.data, self.storage, self.port = db, data, storage, port
+    def __init__(self, db, data, place, port):
+        self.db, self.data, self.place, self.storage, self.port = db, data, place, place.path, port
         self.cert, self.key, self.users = (os.path.join(data, n) for n in ("store.crt", "store.key", "htpasswd"))
         self.proc, self.lock, self.closing, self.blocked = None, threading.RLock(), threading.Event(), set()
 
     def restart(self):
         with self.lock:
             self.stop()
-            if not self.db.get("address"):
+            if not self.db.get("address") or not self.place.ok():
                 return
             # Written fresh each time, and restarted, so a revoked client is cut off at once.
             with os.fdopen(os.open(self.users, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
@@ -111,7 +125,9 @@ class Store:
         """Bring the storage service back if it ever dies."""
         while not self.closing.wait(5):
             with self.lock:
-                if self.db.get("address") and not self.running() and not self.closing.is_set():
+                if not self.place.ok():
+                    self.stop()  # or backups would go to whatever is underneath the missing disk
+                elif self.db.get("address") and not self.running() and not self.closing.is_set():
                     print("The storage service stopped. Starting it again.", flush=True)
                     self.restart()
 
@@ -124,19 +140,30 @@ class Store:
 
 
 def build(data, require, port, web_cert):
-    storage = os.environ.get("HUB_STORAGE", "/storage")
     store_port = int(os.environ.get("HUB_STORE_PORT", "8200"))
     db = DB(os.path.join(data, "server.db"), SCHEMA)
     for table, column, kind in (("invites", "quota", "INTEGER"), ("clients", "quota", "INTEGER"), ("clients", "quota_base", "INTEGER"),
-                                ("clients", "encrypted_bytes", "INTEGER"), ("clients", "keep", "TEXT")):
+                                ("clients", "encrypted_bytes", "INTEGER"), ("clients", "keep", "TEXT"),
+                                ("invites", "encrypted_only", "INTEGER"), ("clients", "encrypted_only", "INTEGER")):
         if column not in {c["name"] for c in db.q(f"PRAGMA table_info({table})")}:
             db.q(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
-    store = Store(db, data, storage, store_port)
+    browser, unlocked = Browser(), {}
+    place = Place(db, data, os.environ.get("HUB_STORAGE", "/storage"), browser.targets_root, os.environ.get("HUB_STORAGE_NAME", ""))
+    try:
+        place.adopt(sure=not GUIDED)
+    except (OSError, StorageError) as e:
+        print(f"The storage folder cannot be used: {e}", flush=True)
+    storage = place.active = place.path
+    store = Store(db, data, place, store_port)
     store.restart()
     threading.Thread(target=store.watch, daemon=True).start()
     ui, public = APIRouter(prefix="/api", dependencies=[Depends(require)]), APIRouter(prefix="/api/agent")
 
-    browser, unlocked = Browser(), {}
+    deleting = thin.Sessions(storage)
+
+    def ready():
+        if problem := place.problem():
+            raise HTTPException(503, problem)
 
     readable_root = os.path.join(storage, "readable")
 
@@ -181,7 +208,15 @@ def build(data, require, port, web_cert):
                 if backups or trash:
                     print(f"Removed {len(backups)} old backups and {len(trash)} dates from the trash can in {folder}", flush=True)
 
+    def hourly():
+        deleting.sweep()
+        for c in db.q("SELECT id FROM clients"):
+            copy, made = thin.safety_copy(storage, c["id"])
+            if copy and c["id"] not in deleting.open and time.time() - made > thin.SAFE_DAYS * 86400:
+                shutil.rmtree(copy)
+
     space = usage.Usage(db, storage, readable_jobs, enforce, tidy)
+    space.ready, space.hourly = place.ok, hourly
     space.start()
     tailnet = Tailnet(data, "server")
 
@@ -215,7 +250,7 @@ def build(data, require, port, web_cert):
 
     def adopt_unknown():
         """List backups found on the disk even if this server's own database was lost."""
-        for name in os.listdir(storage):
+        for name in os.listdir(storage) if place.ok() else []:
             if re.fullmatch(r"c[0-9a-f]{12}", name) and os.path.isfile(os.path.join(storage, name, "config")):
                 db.q("INSERT OR IGNORE INTO clients(id,name,pw_sha1,token,created,revoked) VALUES(?,?,'','',?,1)",
                      name, f"Found on disk ({name})", time.time())
@@ -256,12 +291,12 @@ def build(data, require, port, web_cert):
         adopt_unknown()
         for c in db.q("SELECT id FROM clients WHERE encrypted_bytes IS NULL"):
             space.request(c["id"])
-        fs = os.statvfs(storage)
-        return {"address": db.get("address"), "store_running": store.running(),
-                "disk_total": fs.f_blocks * fs.f_frsize, "disk_free": fs.f_bavail * fs.f_frsize,
-                "clients": [{**c, "used": space.used(c["id"]), "encrypted": os.path.isfile(os.path.join(storage, c["id"], "config")),
+        d = monitor.disk(storage, 100)
+        return {"address": db.get("address"), "store_running": store.running(), "disk_total": d["total"], "disk_free": d["free"],
+                "storage": {"chosen": bool(place.saved), "name": place.shown(storage) if place.saved else None, "problem": place.problem()}, "undo_days": thin.SAFE_DAYS,
+                "clients": [{**c, "undo": thin.safety_copy(storage, c["id"])[1], "used": space.used(c["id"]), "encrypted": os.path.isfile(os.path.join(storage, c["id"], "config")),
                              "readable": [{"id": i, "name": n} for i, n, _ in readable_jobs(c["id"])]}
-                            for c in db.q("SELECT id,name,created,last_seen,last_status,revoked,quota FROM clients ORDER BY name")]}
+                            for c in db.q("SELECT id,name,created,last_seen,last_status,revoked,quota,encrypted_only FROM clients ORDER BY name")]}
 
     @ui.get("/server/clients/{cid}/keep")
     def show_keep(cid: str):
@@ -290,24 +325,54 @@ def build(data, require, port, web_cert):
     def old_encrypted(cid: str):
         """Encrypted backups that the same settings would delete. The server has no key, so someone must do it by hand."""
         client_row(cid)
-        jobs, keep = {}, keep_for(cid)
-        for s in guarded(engine_for(cid).listing, browser.outside):
-            jobs.setdefault((s["name"], tuple(s["paths"])), {})[s["id"]] = datetime.datetime.fromtimestamp(s["time"])
-        return [i for times in jobs.values() for i in expired(times, keep)]
+        return old_snapshots(guarded(engine_for(cid).listing, browser.outside), keep_for(cid))
+
+    @ui.post("/server/clients/{cid}/undo")
+    def undo(cid: str):
+        """Returns encrypted backups that the client deleted."""
+        client_row(cid)
+        ready()
+        if cid in deleting.open:
+            raise HTTPException(409, "Old backups are being deleted right now. Try again when that is done")
+        try:
+            thin.put_back(storage, cid)
+        except thin.ThinError as e:
+            raise HTTPException(409, str(e)) from None
+        space.request(cid)
+        return {"ok": True}
+
+    @ui.get("/server/storage")
+    def storage_options():
+        return place.options()
+
+    @ui.post("/server/storage")
+    def choose_storage(body: Choice):
+        if not GUIDED:
+            raise HTTPException(409, "STORAGE_PATH decides this. Remove HUB_ROLE from docker-compose.yml to choose here")
+        restart.check()
+        try:
+            place.choose(body.disk, body.folder)
+        except StorageError as e:
+            raise HTTPException(409, str(e)) from None
+        restart()
+        return {"ok": True}
 
     @ui.get("/server/usage")
     def usage_history():
         return {"disk": space.history(""), "clients": {c["id"]: space.history(c["id"]) for c in db.q("SELECT id FROM clients")}}
 
     @ui.put("/server/clients/{cid}/quota")
-    def set_quota(cid: str, body: Quota):
+    def set_quota(cid: str, body: Limits):
         client_row(cid)
+        if body.encrypted_only is not None:
+            db.q("UPDATE clients SET encrypted_only=? WHERE id=?", body.encrypted_only, cid)
         db.q("UPDATE clients SET quota=?, quota_base=? WHERE id=?", body.quota, space.used(cid) or 0, cid)
         enforce()
         return {"ok": True}
 
     @ui.put("/server/address")
     def set_address(body: Address):
+        ready()
         if db.get("address") != body.address:
             if db.q("SELECT 1 FROM clients WHERE revoked=0"):
                 raise HTTPException(409, "Clients are already paired to the current address")
@@ -316,19 +381,20 @@ def build(data, require, port, web_cert):
             store.restart()
         return {"ok": True}
 
-    def make_code(name, cid=None, quota=None):
+    def make_code(name, cid=None, quota=None, encrypted_only=False):
+        ready()
         if not db.get("address"):
             raise HTTPException(409, "Set this server's address first")
         secret = secrets.token_urlsafe(24)
         db.q("DELETE FROM invites WHERE expires<?", time.time())
-        db.q("INSERT INTO invites(secret,name,expires,client,quota) VALUES(?,?,?,?,?)", digest(secret), name, time.time() + 3600, cid, quota)
+        db.q("INSERT INTO invites(secret,name,expires,client,quota,encrypted_only) VALUES(?,?,?,?,?,?)", digest(secret), name, time.time() + 3600, cid, quota, encrypted_only)
         code = json.dumps({"h": db.get("address"), "p": port, "f": monitor.fingerprint(web_cert), "s": secret,
                            "r": bool(cid), **({"t": tailnet.address} if tailnet.address else {})})
         return {"code": base64.urlsafe_b64encode(code.encode()).decode(), "expires_in": 3600}
 
     @ui.post("/server/invites")
     def invite(body: Invite):
-        return make_code(body.name, quota=body.quota)
+        return make_code(body.name, quota=body.quota, encrypted_only=body.encrypted_only)
 
     @ui.post("/server/clients/{cid}/replace")
     def replace(cid: str):
@@ -345,29 +411,38 @@ def build(data, require, port, web_cert):
 
     @public.post("/pair")
     def pair(body: Pair):
-        rows = db.q("DELETE FROM invites WHERE secret=? AND expires>? RETURNING name, client, quota", digest(body.secret), time.time())
+        ready()
+        rows = db.q("DELETE FROM invites WHERE secret=? AND expires>? RETURNING name, client, quota, encrypted_only", digest(body.secret), time.time())
         if not rows:
             raise HTTPException(403, "This code is wrong, expired or already used")
         cid, pw, token = rows[0]["client"] or "c" + secrets.token_hex(6), secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         sha = base64.b64encode(hashlib.sha1(pw.encode()).digest()).decode()
         # A machine that takes over from another keeps the quota it had.
-        db.q("INSERT INTO clients(id,name,pw_sha1,token,created,quota,encrypted_bytes,keep) VALUES(?,?,?,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET "
+        db.q("INSERT INTO clients(id,name,pw_sha1,token,created,quota,encrypted_bytes,keep,encrypted_only) VALUES(?,?,?,?,?,?,0,?,?) ON CONFLICT(id) DO UPDATE SET "
              "pw_sha1=excluded.pw_sha1, token=excluded.token, revoked=0",
-             cid, rows[0]["name"], sha, digest(token), time.time(), rows[0]["quota"], Keep().model_dump_json())
+             cid, rows[0]["name"], sha, digest(token), time.time(), rows[0]["quota"], Keep().model_dump_json(), rows[0]["encrypted_only"])
         store.restart()
         with open(store.cert) as f:
             return {"id": cid, "password": pw, "token": token, "store_port": store_port, "store_cert": f.read()}
 
-    def agent(request):
+    def agent(request, use_disk=True):
         token = request.headers.get("authorization", "").removeprefix("Bearer ")
-        rows = db.q("SELECT id, name FROM clients WHERE token=? AND revoked=0", digest(token)) if token else []
+        rows = db.q("SELECT id, name, encrypted_only FROM clients WHERE token=? AND revoked=0", digest(token)) if token else []
         if not rows:
             raise HTTPException(401, "Unknown client")
+        if use_disk:
+            ready()
         return rows[0]
 
     def job_store(client, uid, name):
         known = [f for i, _, f in readable_jobs(client["id"]) if i == uid]
         return Readable(known[0] if known else new_folder(client, uid, name), lambda: space.left(client["id"]))
+
+    def busy():
+        if converting or deleting.open or any(x.locked() for x in receiving.values()):
+            return "A client is using this server right now. Try again when it is done"
+        return "A restore is running. Try again when it is done" if any(r["status"] == "running" for r in browser.restores) else None
+    restart.blockers.append(busy)
 
     def converted(client, uid):
         converting.discard((client["id"], uid))
@@ -379,6 +454,8 @@ def build(data, require, port, web_cert):
         client = agent(request)
         if not re.fullmatch(r"[0-9a-f]{8}", uid):
             raise HTTPException(400, "Invalid job")
+        if client["encrypted_only"]:
+            raise HTTPException(403, ENCRYPTED_ONLY)
         repo, mine = Restic(os.path.join(storage, client["id"]), body.recovery_key), (client["id"], uid)
         guarded(repo.check_connection)
         lock = receiving.get(mine)
@@ -391,14 +468,17 @@ def build(data, require, port, web_cert):
     @public.websocket("/readable/{uid}")
     async def receive(ws: WebSocket, uid: str, name: str):
         try:
-            client = agent(ws)
+            client = agent(ws, use_disk=False)
         except HTTPException:
             return await ws.close(1008)
         if not re.fullmatch(r"[0-9a-f]{8}", uid):
             return await ws.close(1008)
         await ws.accept()
+        refused = place.problem() or (ENCRYPTED_ONLY if client["encrypted_only"] else None)
         lock = receiving.setdefault((client["id"], uid), asyncio.Lock())
-        if lock.locked() or (client["id"], uid) in converting:
+        if refused:
+            await ws.send_text(json.dumps({"type": "failed", "message": refused}))
+        elif lock.locked() or (client["id"], uid) in converting:
             await ws.send_text(json.dumps({"type": "failed", "message": "The server is still tidying up the last attempt. Try again shortly"}))
         else:
             async with lock:
@@ -455,12 +535,44 @@ def build(data, require, port, web_cert):
     def own_usage(request: Request):
         return space.history(agent(request)["id"])
 
+    @public.get("/thin")
+    def thinning(request: Request):
+        """What the client needs to know before it deletes its old encrypted backups."""
+        cid = agent(request)["id"]
+        made = thin.safety_copy(storage, cid)[1]
+        return {"keep": keep_for(cid).model_dump(), "next": made and made + thin.SAFE_DAYS * 86400, "days": thin.SAFE_DAYS}
+
+    @public.post("/thin/start")
+    def start_thinning(request: Request):
+        cid = agent(request)["id"]
+        if not keep_for(cid).enabled:
+            raise HTTPException(409, "Deleting old backups is turned off on the server")
+        try:
+            deleting.start(cid)
+        except (thin.ThinError, OSError) as e:
+            raise HTTPException(409, str(e)) from None
+        return {"ok": True}
+
+    @public.post("/thin/finish")
+    def finish_thinning(request: Request):
+        cid = agent(request)["id"]
+        deleting.finish(cid)
+        space.request(cid)
+        return {"ok": True}
+
+    @public.api_route("/thin/repo/{path:path}", methods=["GET", "HEAD", "POST", "DELETE"])
+    async def thin_repo(path: str, request: Request):
+        cid, body = agent(request)["id"], await request.body() if request.method == "POST" else None
+        status, headers, parts = await asyncio.to_thread(deleting.forward, cid, request.method, path, dict(request.query_params),
+                                                         {k: v for k, v in request.headers.items() if k in thin.HEADERS}, body)
+        return StreamingResponse(parts, status_code=status, headers=headers)
+
     measured = {}
 
     @public.post("/report")
     def report(body: Report, request: Request):
         token = request.headers.get("authorization", "").removeprefix("Bearer ")
-        rows = db.q("UPDATE clients SET last_seen=?, last_status=? WHERE token=? AND revoked=0 RETURNING id",
+        rows = db.q("UPDATE clients SET last_seen=?, last_status=? WHERE token=? AND revoked=0 RETURNING id, encrypted_only",
                     time.time(), json.dumps(body.model_dump()["jobs"]), digest(token))
         if not rows:
             raise HTTPException(401, "Unknown client")
@@ -471,14 +583,16 @@ def build(data, require, port, web_cert):
             measured[cid] = runs
             space.request(cid)
         return {"storage": space.storage_for(cid) or monitor.disk(storage, db.get("storage_warn")), "used": space.used(cid),
-                "tail": tailnet.address, "store_running": store.running()}
+                "tail": tailnet.address, "store_running": store.running(), "encrypted_only": bool(rows[0]["encrypted_only"])}
 
     started = time.time()
 
     def status():
         d = monitor.disk(storage, db.get("storage_warn"))
         problems = monitor.low_disk("Backup storage", d) + tailnet.problems()
-        if db.get("address") and not store.running():
+        if missing := place.saved and place.problem():
+            problems.append(missing)
+        elif db.get("address") and not store.running():
             problems.append("The storage service is not running")
         clients = []
         for c in db.q("SELECT * FROM clients WHERE revoked=0 ORDER BY name"):
@@ -494,4 +608,4 @@ def build(data, require, port, web_cert):
             clients.append({"id": c["id"], "storage": quota, "name": c["name"], "connected": connected, "last_seen": c["last_seen"], "jobs": jobs})
         return {"problems": problems, "storage": d, "clients": clients}
 
-    return [ui, public, tailnet.router(require), *monitor.routers(db, require, "server", port, web_cert, status)], lambda: (tailnet.close(), space.close(), store.close())
+    return [ui, public, tailnet.router(require), *monitor.routers(db, require, "server", port, web_cert, status)], lambda: (tailnet.close(), space.close(), deleting.close(), store.close())

@@ -17,11 +17,12 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import copies, monitor, places, tunnel
+from . import copies, monitor, places, thin, tunnel
 from .browser import Browser, guarded
-from .core import DB
+from .core import DB, restart
 from .encrypted import Restic, ResticError
 from .remote import RemoteReadable
+from .retention import Keep, old_snapshots
 from .route import Route
 from .schedule import Schedule, around
 from .tailnet import Tailnet
@@ -32,6 +33,10 @@ CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, pa
 CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, job INTEGER, started REAL, finished REAL,
   status TEXT, snapshot TEXT, message TEXT);
 """
+
+
+class Auto(BaseModel):
+    auto: bool
 
 
 class PairCode(BaseModel):
@@ -107,7 +112,8 @@ def build(data, require, port, web_cert_path):
         """Returns warnings. One job that cannot be sent does not hold up the others."""
         if not server_data:
             raise ResticError("There is no backup server on this machine any more")
-        todo, failed, warnings = copies.parts(os.environ.get("HUB_STORAGE", "/storage"), server_data), [], []
+        kept = copies.storage_of(server_data)
+        todo, failed, warnings = copies.parts(kept, server_data) if kept else [], [], []
         if not todo:
             raise ResticError("This server has no backups to copy yet")
         for n, (uid, name, folder) in enumerate(todo, 1):
@@ -250,6 +256,8 @@ def build(data, require, port, web_cert_path):
             if missing:
                 raise ResticError("Not found: " + ", ".join(missing))
             skip = places.seen_under(browser.root, os.path.join(data, "cache"))
+            if server_data and (kept := copies.storage_of(server_data)):
+                skip += places.seen_under(browser.root, kept)  # other machines' backups, which have a copy job of their own
             check_in()  # the quota may have changed a moment ago
             for _ in range(3):
                 if contact["error"] and route.needed():
@@ -257,6 +265,13 @@ def build(data, require, port, web_cert_path):
                     check_in()
             if j["kind"] == "encrypted":
                 check_quota()
+                for wait in (6, 0):  # it may only be starting
+                    if (contact["reply"] or {}).get("store_running", True):
+                        break
+                    if not wait:
+                        raise ResticError("The storage service on the backup server is not running. Its backup disk may be missing")
+                    stopping.wait(wait)
+                    check_in()
                 summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"], skip=skip)
                 snapshot = summary["snapshot_id"]
             elif j["kind"] == "copies":
@@ -267,6 +282,8 @@ def build(data, require, port, web_cert_path):
                 snapshot, warnings = send_readable(j, paths, skip, lambda p: on_progress({**p, "current": [browser.root + f for f in p["current"]]}))
                 warnings = [problem, *warnings] if problem else warnings
             status, message = ("warning" if warnings else "ok"), "\n".join(warnings[:50])
+            if j["kind"] == "encrypted" and db.get("thin_auto"):
+                delete_old(run)
         except Exception as e:
             status, message = "failed", getattr(e, "detail", None) or str(e) or type(e).__name__
         finally:
@@ -275,6 +292,37 @@ def build(data, require, port, web_cert_path):
         db.q("UPDATE runs SET finished=?, status=?, snapshot=?, message=? WHERE id=?",
              time.time(), status, snapshot, message, run)
         wake.set()
+
+    def old_backups():
+        """(what the server says about deleting, ids to delete, how many there are)"""
+        with on_server() as c:
+            r = c.get("/api/agent/thin")
+        if r.status_code != 200:
+            raise ResticError("Update BackUpHub on the server first" if r.status_code == 404 else r.json().get("detail", "The server refused"))
+        listing = restic().listing(outside)
+        return r.json(), old_snapshots(listing, Keep(**r.json()["keep"])), len(listing)
+
+    def delete_old(run=None):
+        """Deletes the old encrypted backups that the server's settings no longer need. The key never leaves this machine."""
+        try:
+            info, old, _ = old_backups()
+            if not old or not info["keep"]["enabled"] or (info["next"] or 0) > time.time():
+                return
+            if run:
+                progress[run] = {"counting": False, "bytes_done": 0, "bytes_total": 0, "files_done": 0, "files_total": 0, "seconds_left": None,
+                                 "percent": None, "current": [], "step": f"Deleting {len(old)} old backups"}
+            with on_server() as c:
+                r = c.post("/api/agent/thin/start", timeout=300)
+                if r.status_code != 200:
+                    raise ResticError(r.json().get("detail", "The server refused"))
+                try:
+                    with thin.relay(on_server) as address:
+                        Restic(address, db.get("key"), cache_dir=os.path.join(data, "cache")).delete(old)
+                finally:
+                    c.post("/api/agent/thin/finish")
+            db.set("thin", {"at": time.time(), "count": len(old), "error": None})
+        except Exception as e:
+            db.set("thin", {"at": time.time(), "count": 0, "error": str(getattr(e, "detail", None) or e or type(e).__name__)[:500]})
 
     def launch(j):
         """Start a job, or return None if another is still running."""
@@ -295,11 +343,44 @@ def build(data, require, port, web_cert_path):
     @ui.get("/client")
     def overview():
         s, now = db.get("server"), status()
-        return {"has_server": bool(server_data), "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
+        return {"has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
                          for r in db.q("SELECT * FROM runs ORDER BY id DESC LIMIT 50")]}
+
+    thinning = []
+
+    @ui.get("/client/old")
+    def show_old():
+        info, old, total = guarded(old_backups)
+        return {"old": len(old), "total": total, "next": info["next"], "enabled": info["keep"]["enabled"], "days": info["days"]}
+
+    @ui.put("/client/old")
+    def set_auto(body: Auto):
+        db.set("thin_auto", body.auto)
+        return {"ok": True}
+
+    @ui.post("/client/old/delete")
+    def delete_now():
+        if not busy.acquire(blocking=False):
+            raise HTTPException(409, "A backup is running. Try again when it is done")
+        thinning.append(True)
+
+        def work():
+            try:
+                delete_old()
+            finally:
+                thinning.clear()
+                busy.release()
+        threading.Thread(target=work, daemon=True).start()
+        return {"ok": True}
+
+    def in_use():
+        if busy.locked():
+            return "A backup is running. Try again when it is done"
+        return "A restore is running. Try again when it is done" if any(r["status"] == "running" for r in browser.restores) else None
+    restart.blockers.append(in_use)
 
     @ui.get("/client/usage")
     def usage_history():
@@ -395,6 +476,8 @@ def build(data, require, port, web_cert_path):
     def check(body, old=None):
         if old and (old["kind"] == "copies") != (body.kind == "copies"):
             raise HTTPException(400, "This job cannot be changed to that kind. Add a new one")
+        if body.kind != "encrypted" and (contact["reply"] or {}).get("encrypted_only"):
+            raise HTTPException(400, "The server only accepts encrypted backups from this machine")
         if body.kind == "copies":
             if not server_data:
                 raise HTTPException(400, "This machine is not a backup server")

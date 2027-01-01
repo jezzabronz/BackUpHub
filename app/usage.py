@@ -91,6 +91,7 @@ class Usage:
         self.db, self.storage, self.readable_jobs, self.on_change, self.tidy = db, storage, readable_jobs, on_change, tidy
         self.todo, self.waiting, self.lock = queue.Queue(), set(), threading.Lock()
         self.closing = threading.Event()
+        self.ready, self.hourly = lambda: True, lambda: None
 
     def start(self):
         for c in self.db.q("SELECT id FROM clients"):
@@ -111,6 +112,8 @@ class Usage:
                 return
             with self.lock:
                 self.waiting.discard(cid)
+            if not self.ready():
+                continue  # the disk is missing, which must not look like the backups are gone
             try:
                 self.tidy(cid)
             except Exception as e:
@@ -123,6 +126,9 @@ class Usage:
     def _tick(self):
         while True:
             try:
+                if not self.ready():
+                    continue
+                self.hourly()
                 fs = os.statvfs(self.storage)
                 self._remember("", (fs.f_blocks - fs.f_bavail) * fs.f_frsize)
                 for c in self.db.q("SELECT id FROM clients"):
@@ -132,8 +138,9 @@ class Usage:
                 self.db.q("DELETE FROM history WHERE hour<? AND hour%24!=0", int(time.time() // 3600) - 60 * 24)
             except Exception as e:
                 print(f"Could not record the space used: {e!r}", flush=True)
-            if self.closing.wait(3600):
-                return
+            finally:
+                if self.closing.wait(3600):
+                    return
 
     def close(self):
         self.closing.set()
@@ -184,9 +191,13 @@ class Usage:
         if not r or not r[0]["quota"]:
             return None
         quota, used = r[0]["quota"], self.used(cid) or 0
-        fs = os.statvfs(self.storage)
+        try:
+            fs = os.statvfs(self.storage)
+            room = fs.f_bavail * fs.f_frsize
+        except OSError:
+            room = 0
         percent = round(100 * used / quota, 1)
-        return {"total": quota, "used": used, "free": min(max(0, quota - used), fs.f_bavail * fs.f_frsize), "used_percent": percent,
+        return {"total": quota, "used": used, "free": min(max(0, quota - used), room), "used_percent": percent,
                 "low": percent >= QUOTA_WARN, "full": used >= quota, "quota": True}
 
     def cut_off(self):
