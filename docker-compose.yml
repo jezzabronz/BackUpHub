@@ -1,18 +1,25 @@
-# Client: the machine being backed up. Everything else is configured in the web page.
+# One file for every machine. Whether it is a client, a server or both is chosen in the web page.
+# To change anything here, put a line such as HUB_PORT=9443 in a file called .env beside this one (see the README).
 services:
   backuphub:
     image: ghcr.io/jezzabronz/backuphub:latest
     container_name: backuphub
     restart: unless-stopped
     environment:
-      HUB_ROLE: client
+      HUB_PORT: ${HUB_PORT:-8443}
+      HUB_SECOND_PORT: ${HUB_SECOND_PORT:-8444}
+      HUB_STORE_PORT: ${HUB_STORE_PORT:-8200}
+      HUB_STORAGE_NAME: ${STORAGE_PATH:-}
     ports:
-      - "8443:8443"
+      - "${HUB_PORT:-8443}:${HUB_PORT:-8443}"                 # web page
+      - "${HUB_SECOND_PORT:-8444}:${HUB_SECOND_PORT:-8444}"   # second web page, if this is a server and a client
+      - "${HUB_STORE_PORT:-8200}:${HUB_STORE_PORT:-8200}"     # backup data, if this is a server
     volumes:
       - ./data:/data
-      - /:/host:ro,rslave                # read-only view of this machine
-      - /etc/localtime:/etc/localtime:ro # schedules use this machine's time
-      # Places you can restore to
+      - ${STORAGE_PATH:-./storage}:/storage  # only used if you choose it in the web page
+      - /:/host:ro,rslave                    # read-only view of this machine, to back it up
+      - /etc/localtime:/etc/localtime:ro     # schedules use this machine's time
+      # Disks that can store backups, and places you can restore to
       - ./restore:/targets/restore
       - /mnt:/targets/mnt:rslave
       - /media:/targets/media:rslave

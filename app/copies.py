@@ -4,6 +4,7 @@ Only the newest backup of each job is sent. The other server keeps its own dated
 dated folder would list every file again for each date.
 """
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -35,6 +36,19 @@ def _names(server_data):
             c.close()
     except sqlite3.Error:
         return {}
+
+
+def storage_of(server_data):
+    """Where the server on this machine keeps its backups, or None."""
+    try:
+        c = sqlite3.connect(f"file:{os.path.join(server_data, 'server.db')}?mode=ro", uri=True, timeout=10)
+        try:
+            row = c.execute("SELECT v FROM settings WHERE k='storage'").fetchone()
+            return json.loads(row[0])["path"] if row else None
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return None
 
 
 def parts(storage, server_data):

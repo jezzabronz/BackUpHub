@@ -29,7 +29,10 @@ def fingerprint(cert_path):
 
 
 def disk(path, warn):
-    fs = os.statvfs(path)
+    try:
+        fs = os.statvfs(path)
+    except OSError:
+        return {"total": 0, "free": 0, "used_percent": 0, "low": False}  # the missing disk is reported by itself
     total, free = fs.f_blocks * fs.f_frsize, fs.f_bavail * fs.f_frsize
     used = round(100 * (1 - free / total), 1) if total else 0
     return {"total": total, "free": free, "used_percent": used, "low": used >= warn}

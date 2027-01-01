@@ -4,6 +4,7 @@
 
 Incremental backups between Linux machines, set up entirely from a web page on each one, with Home Assistant alerts when something goes wrong.
 
+- **One install for every machine.** Choose in the browser whether it is a client, a server or both.
 - **Encrypted backups to another machine.** Files are encrypted before they leave. The backup server cannot read them, and a hacked client cannot delete old ones.
 - **Or readable backups, for your own server.** Dated folders of ordinary files on the server's disk that you can open without BackUpHub. Unchanged files take no extra space. You choose per job.
 - **Schedules**, set per job in the browser.
@@ -25,10 +26,10 @@ Built on [restic](https://restic.net), its [REST server](https://github.com/rest
 ## Contents
 
 1. [What you need](#what-you-need)
-2. [Install the server](#1-install-the-server)
-3. [Install the client](#2-install-the-client)
-4. [Create a backup and test it](#3-create-a-backup-and-test-it)
-5. [Home Assistant and phone alerts](#4-home-assistant-and-phone-alerts)
+2. [Install it](#1-install-it)
+3. [Create a backup and test it](#2-create-a-backup-and-test-it)
+4. [Home Assistant and phone alerts](#3-home-assistant-and-phone-alerts)
+5. [Backups for a friend](#backups-for-a-friend)
 6. [If a machine dies](#if-a-machine-dies)
 7. [Updating](#updating) · [Settings](#settings) · [Troubleshooting](#troubleshooting) · [Security](#security) · [Development](#development)
 
@@ -40,32 +41,9 @@ Built on [restic](https://restic.net), its [REST server](https://github.com/rest
 
 If your user is not in the `docker` group, put `sudo` before each `docker` command.
 
-## 1. Install the server
+## 1. Install it
 
-**Choose the storage folder.** It should be on the backup disk, not the system disk. The folder must exist: if the disk is missing later, the server refuses to start instead of filling the system disk.
-
-```bash
-sudo mkdir -p /path/to/backup-disk/backuphub
-```
-
-**Download and start it**, using your folder in the `echo` line:
-
-```bash
-mkdir -p ~/backuphub && cd ~/backuphub
-curl -fsSL -o docker-compose.yml https://raw.githubusercontent.com/jezzabronz/BackUpHub/main/docker-compose.server.yml
-echo 'STORAGE_PATH=/path/to/backup-disk/backuphub' > .env
-docker compose up -d
-docker compose logs
-```
-
-**Set it up in the browser:**
-
-1. Open `https://SERVER_ADDRESS:8443`. Your browser warns about the certificate because the server made its own. Continue past it.
-2. Enter the **setup code** from the log and choose a password.
-3. Under **Storage**, save the address clients will use, such as `192.168.1.20`. It cannot be changed while clients are paired, so give the server a fixed address first.
-4. Under **Add a client**, enter a name, and a [quota](#quotas) if you want one, and choose **Create pairing code**. It works once, for an hour.
-
-## 2. Install the client
+It is the same on every machine. Start with the server, because the client needs a code from it.
 
 ```bash
 mkdir -p ~/backuphub && cd ~/backuphub
@@ -74,17 +52,29 @@ docker compose up -d
 docker compose logs
 ```
 
-1. Open `https://CLIENT_ADDRESS:8443`, enter the setup code from the log and choose a password.
-2. Paste the pairing code and choose **Pair**.
-3. **Save the recovery key somewhere other than this machine**, such as a password manager and a printed copy. If you lose this machine and the key, nobody can open the backups.
+Open `https://MACHINE_ADDRESS:8443`. Your browser warns about the certificate because the machine made its own. Continue past it, enter the **setup code** from the log and choose a password. Then choose what the machine should do:
 
-The client container runs as root with read-only access to the whole filesystem, so you can choose any folder.
+- **Store backups for other machines** (a server). Choose the disk, and check the address that other machines will use. It cannot be changed while clients are connected, so give the server a fixed address first. Then make a pairing code for the first client. It works once, for an hour.
+- **Back up this machine** (a client). Paste the pairing code, and **save the recovery key somewhere other than this machine**, such as a password manager and a printed copy. If you lose this machine and the key, nobody can open its encrypted backups.
+- **Both**. See [Server and client on one machine](#server-and-client-on-one-machine).
 
-## 3. Create a backup and test it
+You can leave the steps at any time with **Finish later**, and add the other role later at the bottom of the page.
 
-1. On the client's page, under **Add a job**, name it, add a small folder, choose a schedule and save.
+**The backup disk.** Disks mounted under `/mnt` or `/media` are listed. For a disk mounted anywhere else, put its folder in `~/backuphub/.env` and run `docker compose up -d` again:
+
+```bash
+echo 'STORAGE_PATH=/path/to/backup-disk/backuphub' >> .env
+```
+
+BackUpHub puts a small marker file in the folder. If the disk is missing later, it stops and alerts you instead of filling the system disk.
+
+The container runs as root with read-only access to the whole filesystem, so that a client can back up any folder. On a machine that will only ever be a server, you can remove the `/:/host` line from `docker-compose.yml`.
+
+## 2. Create a backup and test it
+
+1. On the client's page, under **Add a job**, name it, open a small folder and choose **Add this folder**, choose a schedule and save.
 2. Choose **Back up now** and wait for **Last run ok**. "Some files skipped" (a warning) means some files could not be read or changed during the copy.
-3. Choose **Browse and restore** and download a file.
+3. Choose **Browse and restore**, click a file and download it. **List** and **Icons** change how files are shown.
 4. On the **server's** page, choose **Browse and restore** and enter the recovery key. This proves you could recover without the client.
 
 ### Get a deleted file back
@@ -95,7 +85,7 @@ For readable backups it is also a normal folder, `Trash`, beside the dated folde
 
 ### Find an older version of a file
 
-Choose **Browse and restore**, then **Recently changed files**. It shows the folders and files that were replaced or deleted in the last 24 hours, 7 days or 30 days. Open a file's **Versions** to download or restore any version that was backed up, even if the file is gone now. **Versions** is also there when you browse by date.
+Choose **Browse and restore**, then **Recently changed files**. It shows the folders and files that were replaced or deleted in the last 24 hours, 7 days or 30 days. Click a file to download or restore any version that was backed up, even if the file is gone now. When you browse by date, click a file and choose **Older versions**.
 
 You get one version per backup, so a file saved twice between two backups keeps only the second. If a file took the place of a folder with the same name, look for the old folder with **Browse by date**.
 
@@ -112,11 +102,12 @@ Anything older than 6 months is deleted for good. Choose **Show what would be de
 - This is on for new clients. Clients from before version 0.7 keep everything until you turn it on.
 - Ages count back from the newest backup of each job. A machine that has been off for a year still has its history, and the newest backup is never deleted.
 - A client cannot change these settings or delete anything.
-- The server cannot open encrypted backups, so it cannot thin them by itself. On the server's page, open them with the recovery key, choose **Delete encrypted backups**, then **Delete old ones**.
+- The server cannot open encrypted backups, so it cannot thin them by itself. The client can, using the server's settings: on its page, under **Old encrypted backups**, choose **Show what would be deleted**, or turn on **Delete old encrypted backups automatically**. The recovery key stays on the client.
+- After a client deletes encrypted backups, the server keeps a safety copy for 14 days that the client cannot reach, and **Put back deleted backups** returns them. So a hacked client still cannot destroy backups. The disk space is freed after those 14 days, and the client can delete again then.
 
 ### Read a file without restoring it
 
-Choose **Open** beside a file, or beside one of its versions. It opens in a new tab if a browser can show it: PDFs, pictures, video, audio, web pages, text, logs, settings and code. Web pages from a backup are shown without their scripts or linked files. Video and sound play from the start, and you may not be able to skip ahead. Office documents have to be downloaded.
+Click a file, then **Open**. Its older versions have **Open** too. It opens in a new tab if a browser can show it: PDFs, pictures, video, audio, web pages, text, logs, settings and code. Web pages from a backup are shown without their scripts or linked files. Video and sound play from the start, and you may not be able to skip ahead. Office documents have to be downloaded.
 
 ### Encrypted or readable?
 
@@ -162,14 +153,7 @@ The server still needs an address under **Storage**, even if every client is rem
 
 One machine can store backups for others and also back up to another server. Use this to keep a second copy of your backups somewhere else, or to have two machines back each other up.
 
-For a new installation, follow [Install the server](#1-install-the-server) but download `docker-compose.both.yml` instead of `docker-compose.server.yml`. For a machine that already runs BackUpHub:
-
-1. In `docker-compose.yml`, change `HUB_ROLE` to `both`.
-2. Under `ports`, make sure there are `"8443:8443"`, `"8444:8444"` and `"8200:8200"`.
-3. Under `volumes`, add what is missing from [`docker-compose.both.yml`](docker-compose.both.yml): `/storage` if it was only a client, or `/:/host:ro,rslave` if it was only a server.
-4. Run `docker compose up -d`, and get the setup code for the new page from `docker compose logs`.
-
-What was there before keeps its page on port 8443, its login and its settings. The new page is on port 8444 and has its own login. Each page links to the other. Connect each one to Home Assistant, and to Tailscale if you use it, separately.
+Choose **Both** when you set it up, or use the button at the bottom of the page later. What was there first keeps its page on port 8443, its login and its settings. The new page is on port 8444 and starts with the same password. Each page links to the other. Connect each one to Home Assistant, and to Tailscale if you use it, separately.
 
 ### Copy a server's backups to another server
 
@@ -185,7 +169,7 @@ It sends the newest backup of every job, and new jobs are included by themselves
 
 ### Quotas
 
-A quota limits how much of the server's disk one client may use. Set it when you add the client, or later with **Quota** beside its name on the server's page. Leave it blank for no limit.
+A quota limits how much of the server's disk one client may use. Set it when you add the client, or later with **Quota and privacy** beside its name on the server's page. Leave it blank for no limit.
 
 - The client sees its own quota and a graph of its use, and nothing about the server's disk or other clients. Home Assistant shows the quota as that client's backup storage.
 - At **90%** the client warns you, on its page and through its own phone alerts.
@@ -193,7 +177,7 @@ A quota limits how much of the server's disk one client may use. Set it when you
 
 An encrypted backup that reaches the quota part-way stops there. What it had already sent still takes up space.
 
-## 4. Home Assistant and phone alerts
+## 3. Home Assistant and phone alerts
 
 Needs Home Assistant 2024.12 or newer.
 
@@ -267,6 +251,17 @@ The BackUpHub icon needs Home Assistant 2026.3 or newer, and appears once the in
 
 `GET https://ADDRESS:8443/api/monitor` returns the same status as JSON, with the header `Authorization: Bearer TOKEN`. The token is the `t` value inside the connection code, which is URL-safe base64 of a small JSON object.
 
+## Backups for a friend
+
+Your friend runs their own client, with their own password and recovery key. Nobody shares a login.
+
+1. On your server, connect to Tailscale and set the access rules, as in [Remote clients](#remote-clients). Make a key with the tag `tag:backuphub-client`.
+2. Add a client with a quota, and tick **Only accept encrypted backups**. The server then refuses anything it could read.
+3. Send your friend the Tailscale key and the pairing code privately. They need no Tailscale account.
+4. They install BackUpHub, choose **Back up this machine**, then **On another network**, and paste both.
+
+You see their machine and job names, times, results and space used, but not their files or file names. They see only their own backups. Agree what happens to the backups if either of you stops.
+
 ## If a machine dies
 
 Open the server's page and choose **Open the recovery guide**. In short:
@@ -274,7 +269,7 @@ Open the server's page and choose **Open the recovery guide**. In short:
 - **A few files:** choose **Browse and restore**, enter the recovery key and download them.
 - **Everything, to a disk or share:** mount it on the server under `/mnt`, then use **Restore everything**.
 - **A new machine:** install the client on it, choose **Replace this machine** on the server, and pair it using that code and the recovery key.
-- **The server's system disk died:** install the server again with the same `STORAGE_PATH`. Existing backups are found automatically.
+- **The server's system disk died:** install BackUpHub again, choose **Store backups for other machines**, and pick the same disk and folder. Existing backups are found automatically.
 - **Without BackUpHub:** readable backups are normal folders under `readable` in the storage folder. Encrypted ones are ordinary restic repositories, and the recovery key is the password.
 
 ```bash
@@ -294,13 +289,29 @@ docker compose up -d
 
 HACS shows integration updates separately. Settings and backups are kept.
 
+### From version 0.8 or older
+
+Your old `docker-compose.yml` still works, but it says what the machine does, so the web page cannot change it. To move to the new one, which is the same for every machine:
+
+```bash
+cd ~/backuphub
+cp docker-compose.yml docker-compose.yml.old
+curl -fsSL -o docker-compose.yml https://raw.githubusercontent.com/jezzabronz/BackUpHub/main/docker-compose.yml
+docker compose up -d
+```
+
+It sees what the machine already does, and keeps its jobs, login, pairing and backups. Leave `.env` as it is: a server needs the `STORAGE_PATH` in it. If you changed ports or added folders in the old file, move those changes over first. Ports 8444 and 8200 must be free, or changed in `.env`.
+
 ## Settings
 
 Everything is set in the web pages except these, which go in `~/backuphub/.env`:
 
-| Name | Machine | Meaning |
-|---|---|---|
-| `STORAGE_PATH` | Server | Folder for backups. Required |
+| Name | Meaning |
+|---|---|
+| `STORAGE_PATH` | A folder for backups on a disk that is not under `/mnt` or `/media` |
+| `HUB_PORT` | Port of the web page, 8443 if left out. Choose it before pairing |
+| `HUB_SECOND_PORT` | Port of the second web page, 8444 if left out |
+| `HUB_STORE_PORT` | Port for backup data, 8200 if left out. Choose it before pairing |
 
 Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media`. To offer another place, add a line under `volumes` such as `- /path/to/disk:/targets/mydisk`.
 
@@ -310,13 +321,12 @@ Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media
 
 | Problem | Try |
 |---|---|
-| Server will not start: `bind source path does not exist` | The backup disk is not mounted, or `STORAGE_PATH` is wrong |
+| "The backup disk is missing" | Mount the disk again, then `docker compose restart` |
 | Lost the setup code | `docker compose logs` |
 | Forgot the web password | `docker compose down`, `sudo rm data/auth.db`, `docker compose up -d`, then use the new setup code from the log. Backups are not affected |
 | Pairing cannot reach the server | Check the saved address, and that a firewall allows ports 8443 and 8200 |
 | Tailscale says connected, but the server cannot be reached | Check the tags of both machines and the access rules under [Remote clients](#remote-clients) |
-| Port 8443 is already in use on the client | Change the first number in `ports`, such as `"8444:8443"`. For Home Assistant, set both numbers and add `HUB_PORT: "8444"` under `environment` |
-| Port 8443 is already in use on the server | Set both numbers to the new port and add `HUB_PORT` with it under `environment`, before pairing |
+| A port is already in use | Set another one in `.env`, as under [Settings](#settings), before pairing |
 | Schedule runs at the wrong hour | It uses the machine's own clock and time zone. The time is shown beside the schedule |
 | Home Assistant says the code belongs to a different machine | Check the address. If `data` was deleted, make a new code |
 
@@ -324,7 +334,7 @@ Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media
 
 - Traffic is encrypted with TLS. Pairing and monitoring codes include the machine's certificate fingerprint, so an impostor is rejected.
 - Files are encrypted on the client. The server only sees the key if you enter it there to browse, and then keeps it in memory for up to 30 minutes after its last use.
-- The client cannot delete or overwrite backups on the server. Someone with root on the server can still delete them, but not read them.
+- The client cannot overwrite backups on the server, and can only delete old encrypted ones after the server has made a [safety copy](#old-backups). Someone with root on the server can still delete them, but not read them.
 - The client stores its recovery key, so anyone with root on the client, or its web password, can read its backups.
 
 ## Development
@@ -336,6 +346,7 @@ tests/run.sh        # app tests, in parallel
 tests/ui.sh /tmp    # both web pages in a real browser; saves screenshots
 tests/ha.sh         # integration and alerts in a throwaway Home Assistant
 tests/tailnet.sh    # remote clients, with a throwaway Tailscale control server
+tests/install.sh    # the real docker-compose.yml; only where BackUpHub is not installed
 ```
 
 ## Licence

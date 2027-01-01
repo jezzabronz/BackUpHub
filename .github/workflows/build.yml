@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ["tests/run.sh", "tests/ui.sh /tmp", "tests/ha.sh", "tests/mounts.sh", "tests/tailnet.sh"]
+        suite: ["tests/run.sh", "tests/ui.sh /tmp", "tests/ha.sh", "tests/mounts.sh", "tests/tailnet.sh", "tests/install.sh"]
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t backuphub:dev .
