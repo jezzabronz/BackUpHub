@@ -63,7 +63,8 @@ def parts(storage, server_data):
             if dated and not job.endswith(MARK.strip()):
                 add(f"{cid}/{uid}", f"{names.get(cid, client)} - {job}", os.path.join(folder, dated[-1]))
     for cid in sorted(os.listdir(storage)):
-        # Still encrypted in the copy, and opened with the same recovery key.
-        if re.fullmatch("c[0-9a-f]{12}", cid) and os.path.isfile(os.path.join(storage, cid, "config")) and _any(os.path.join(storage, cid, "snapshots")):
-            add(cid, f"{names.get(cid, cid)} - encrypted", os.path.join(storage, cid))
+        # Copied as they are. Encrypted ones are still opened with the same recovery key, and compact ones need none.
+        if re.fullmatch("c[0-9a-f]{12}(-compact)?", cid) and os.path.isfile(os.path.join(storage, cid, "config")) and _any(os.path.join(storage, cid, "snapshots")):
+            plain = cid.removesuffix("-compact")
+            add(cid, f"{names.get(plain, plain)} - {'encrypted' if plain == cid else 'compact'}", os.path.join(storage, cid))
     return out

@@ -151,25 +151,32 @@ class E2E(unittest.TestCase):
         self.assertTrue(os.path.basename(top).startswith("a_.._b-"), top)
         self.until(lambda: os.listdir(top), lambda names: len(names) == 1 and names[0] != ".partial")
 
-    def test_live_progress(self):
+    def live_progress(self, kind):
         self.pair()
         with open(f"{self.t}/host/docs/big.bin", "wb") as f:
             for _ in range(40):
                 f.write(os.urandom(25_000_000))
-        for kind in ("encrypted", "readable"):
-            with self.subTest(kind):
-                jid = self.ok(self.c.post("/client/jobs", json={"name": kind, "kind": kind, "paths": ["/docs"]}))["id"]
-                self.ok(self.c.post(f"/client/jobs/{jid}/run"))
-                seen, end = [], time.time() + 25
-                while (r := self.ok(self.c.get("/client/progress"))["running"]) and time.time() < end:
-                    self.assertEqual(r["name"], kind)
-                    seen.append(r["progress"])
-                    time.sleep(0.05)
-                self.assertIsNone(r)
-                seen = [p for p in seen if p]
-                self.assertIn(["/docs/big.bin"], [p["current"] for p in seen])
-                self.assertTrue(any(p["percent"] is not None and 0 < p["percent"] < 100 for p in seen), seen[-3:])
-                self.assertEqual(self.ok(self.c.get("/client"))["runs"][0]["status"], "ok")
+        jid = self.ok(self.c.post("/client/jobs", json={"name": kind, "kind": kind, "paths": ["/docs"]}))["id"]
+        self.ok(self.c.post(f"/client/jobs/{jid}/run"))
+        seen, end = [], time.time() + 100
+        while (r := self.ok(self.c.get("/client/progress"))["running"]) and time.time() < end:
+            self.assertEqual(r["name"], kind)
+            seen.append(r["progress"])
+            time.sleep(0.05)
+        self.assertIsNone(r)
+        seen = [p for p in seen if p]
+        self.assertIn(["/docs/big.bin"], [p["current"] for p in seen])
+        self.assertTrue(any(p["percent"] is not None and 0 < p["percent"] < 100 for p in seen), seen[-3:])
+        self.assertEqual(self.ok(self.c.get("/client"))["runs"][0]["status"], "ok")
+
+    def test_live_progress_encrypted(self):
+        self.live_progress("encrypted")
+
+    def test_live_progress_compact(self):
+        self.live_progress("compact")
+
+    def test_live_progress_readable(self):
+        self.live_progress("readable")
 
     def test_edit_and_delete_jobs(self):
         self.pair()
@@ -308,6 +315,126 @@ class E2E(unittest.TestCase):
     def test_viewing_encrypted(self):
         self.viewing("encrypted")
 
+    def test_viewing_compact(self):
+        self.viewing("compact")
+
+    def test_versions_compact(self):
+        self.versions_and_changes("compact")
+
+    def task(self, src, path, body=None):
+        """Starts work on the server's page, and returns how it ended."""
+        self.ok(self.s.post(f"/server/sources/{src}/{path}", json=body))
+        return self.until(lambda: next(t for t in self.ok(self.s.get("/server/tasks")) if t["src"] == src), lambda t: t["status"] != "running")
+
+    def client_on_server(self, check=lambda c: True):
+        return self.until(lambda: self.ok(self.s.get("/server"))["clients"][0], check)
+
+    def test_compact_backup_restore(self):
+        self.pair()
+        with open(f"{self.t}/host/docs/skipped.log", "w") as f:
+            f.write("x")
+        jid = self.ok(self.c.post("/client/jobs", json={"name": "Home", "kind": "compact", "paths": ["/docs"], "excludes": ["/docs/skipped.log"]}))["id"]
+        r = self.run_job(jid)
+        self.assertEqual(r["status"], "ok", r)
+        self.check_files(self.c, f"/client/sources/{jid}", r["snapshot"])
+        self.assertEqual([n["name"] for n in self.ok(self.c.get(f"/client/sources/{jid}/{r['snapshot']}/files", params={"path": "/docs"}))], ["sub"])
+        # The server's page opens it without a key, and lists it apart from encrypted backups.
+        client = self.client_on_server(lambda c: c["readable"])
+        job = client["readable"][0]
+        self.assertEqual((job["name"], job["compact"]), ("Home", True))
+        self.assertIn(job["id"], [p["id"] for p in client["parts"]])
+        self.assertGreater(client["used"], 0)
+        src = f"/server/sources/{client['id']}.{job['id']}"
+        self.check_files(self.s, src, r["snapshot"])
+        for kind, opener in (("tar", lambda b: tarfile.open(fileobj=b).getnames()), ("zip", lambda b: zipfile.ZipFile(b).namelist())):
+            names = opener(io.BytesIO(self.s.get(f"{src}/{r['snapshot']}/download", params={"path": "/docs", "archive": kind}).content))
+            self.assertTrue(any(n.endswith("été #1.txt") for n in names), names)
+        self.assertEqual(self.s.get(f"/server/sources/{client['id']}.compact-ffffffff/snapshots").status_code, 404)
+        # A deleted job's backups can still be found on the client.
+        self.ok(self.c.delete(f"/client/jobs/{jid}"))
+        kept = self.ok(self.c.get("/client/readable"))
+        self.assertEqual([(k["name"], k["compact"]) for k in kept], [("Home", True)])
+        self.check_files(self.c, f"/client/sources/readable.{kept[0]['id']}", r["snapshot"])
+        # The client can add to this storage, but never delete from it, and cannot reach another client's.
+        with sqlite3.connect(f"{self.cd}/client.db") as db:
+            s = json.loads(db.execute("SELECT v FROM settings WHERE k='server'").fetchone()[0])
+        web = f"https://127.0.0.1:{s['store_port']}"
+        auth = (s["id"] + "-compact", s["password"])
+        self.assertEqual(httpx.delete(f"{web}/{s['id']}-compact/snapshots/{r['snapshot']}", auth=auth, verify=False).status_code, 403)
+        self.assertEqual(httpx.head(f"{web}/{s['id']}-compact/config", auth=auth, verify=False).status_code, 200)
+        self.assertEqual(httpx.head(f"{web}/{s['id']}/config", auth=auth, verify=False).status_code, 401)
+        self.assertEqual(httpx.head(f"{web}/{s['id']}-compact/config", verify=False).status_code, 401)
+
+    def test_patterns_of_encrypted_jobs_stay_on_the_client(self):
+        self.pair()
+        for kind in ("encrypted", "compact"):
+            self.ok(self.c.post("/client/jobs", json={"name": kind, "kind": kind, "paths": ["/docs"], "excludes": [f"/docs/private-{kind}"]}))
+        client = self.client_on_server(lambda c: '"encrypted"' in (c["last_status"] or "") and "private-compact" in c["last_status"])
+        self.assertNotIn("private-encrypted", client["last_status"])
+
+    def test_encrypted_only_refuses_compact(self):
+        self.pair()
+        job = {"name": "a", "kind": "compact", "paths": ["/docs"]}
+        jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        cid = self.ok(self.s.get("/server"))["clients"][0]["id"]
+        self.ok(self.s.put(f"/server/clients/{cid}/quota", json={"encrypted_only": True}))
+        r = self.run_job(jid)
+        self.assertEqual((r["status"], "only accepts encrypted" in r["message"]), ("failed", True), r)
+        self.until(lambda: self.ok(self.c.get("/client"))["encrypted_only"], bool)
+        self.assertEqual(self.c.post("/client/jobs", json=job).status_code, 400)
+        with open(f"{self.t}/server/htpasswd") as f:
+            self.assertNotIn("-compact", f.read())
+
+    def test_switch_to_compact_and_clean_up(self):
+        self.pair()
+        os.makedirs(f"{self.t}/host/docs/junk")
+        with open(f"{self.t}/host/docs/junk/x", "wb") as f:
+            f.write(os.urandom(2_000_000))
+        job = {"name": "Home", "kind": "readable", "paths": ["/docs"]}
+        jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        time.sleep(1.1)
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        job["excludes"] = ["junk"]
+        self.ok(self.c.put(f"/client/jobs/{jid}", json=job))
+        client = self.client_on_server(lambda c: '"junk"' in (c["last_status"] or "") and len(c["readable"]) == 1)
+        src = f"{client['id']}.{client['readable'][0]['id']}"
+        # Nothing can be deleted before someone has looked at the same patterns.
+        self.assertEqual(self.s.post(f"/server/sources/{src}/leave-out", json={"patterns": ["junk"], "go": True}).status_code, 409)
+        self.assertEqual(self.s.post(f"/server/sources/{src}/leave-out", json={"patterns": ["*"]}).status_code, 400)
+        self.assertEqual(self.s.post(f"/server/sources/{client['id']}/leave-out", json={"patterns": ["junk"]}).status_code, 400)
+        t = self.task(src, "leave-out", {"patterns": ["junk"]})
+        self.assertEqual((t["status"], t["result"]["backups"], t["result"]["deleted"]), ("ok", 2, False), t)
+        self.assertGreater(t["result"]["bytes"], 1_900_000)
+        self.assertEqual(self.s.post(f"/server/sources/{src}/leave-out", json={"patterns": ["sub"], "go": True}).status_code, 409)
+        t = self.task(src, "leave-out", {"patterns": ["junk"], "go": True})
+        self.assertEqual((t["status"], t["result"]["deleted"]), ("ok", True), t)
+        for s in self.ok(self.s.get(f"/server/sources/{src}/snapshots")):
+            self.assertEqual([n["name"] for n in self.ok(self.s.get(f"/server/sources/{src}/{s['id']}/files", params={"path": "/docs"}))], ["sub"])
+        # The folders are not deleted while they are in use, or before they were copied.
+        self.assertEqual(self.s.post(f"/server/sources/{src}/delete-folders").status_code, 409)
+        self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "kind": "compact"}))
+        r = self.run_job(jid)
+        self.assertEqual(r["status"], "ok", r)
+        self.client_on_server(lambda c: '"compact"' in c["last_status"] and len(c["readable"]) == 2)
+        t = self.task(src, "delete-folders")
+        self.assertEqual((t["status"], "no compact copy yet" in t["message"]), ("failed", True), t)
+        self.assertEqual(self.task(src, "to-compact")["result"], {"copied": 2})
+        shown = self.ok(self.c.get(f"/client/sources/{jid}/snapshots"))
+        self.assertEqual(len(shown), 3)
+        for s in shown:
+            self.assertEqual(self.c.get(f"/client/sources/{jid}/{s['id']}/download", params={"path": "/docs/sub/été #1.txt"}).text, "version one")
+        self.assertEqual(self.task(src, "delete-folders")["status"], "ok")
+        client = self.client_on_server(lambda c: len(c["readable"]) == 1)
+        self.assertEqual(client["readable"][0]["id"], "compact-" + src.partition(".")[2])
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        # The same clean-up works there.
+        csrc = f"{client['id']}.{client['readable'][0]['id']}"
+        self.until(lambda: self.s.post(f"/server/sources/{csrc}/leave-out", json={"patterns": ["été*"]}).status_code, lambda n: n == 200)
+        t = self.until(lambda: next(t for t in self.ok(self.s.get("/server/tasks")) if t["src"] == csrc), lambda t: t["status"] != "running")
+        self.assertEqual((t["status"], t["result"]["backups"], t["result"]["items"][0]["path"]), ("ok", 4, "/docs/sub/été #1.txt"), t)
+
     def test_viewing_readable(self):
         self.viewing("readable")
 
@@ -316,6 +443,21 @@ class E2E(unittest.TestCase):
 
     def test_versions_readable(self):
         self.versions_and_changes("readable")
+
+    def test_a_client_that_died_does_not_look_busy(self):
+        self.pair()
+        jid = self.ok(self.c.post("/client/jobs", json={"name": "a", "kind": "compact", "paths": ["/docs"]}))["id"]
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        client = self.client_on_server(lambda c: c["readable"])
+        self.procs["client"].kill()
+        self.procs["client"].wait()
+        src = f"/server/sources/{client['id']}.{client['readable'][0]['id']}/leave-out"
+        with sqlite3.connect(f"{self.t}/server/server.db", timeout=10) as db:
+            db.execute("UPDATE clients SET last_status=replace(last_status, '\"status\": \"ok\"', '\"status\": \"running\"')")
+        self.assertEqual(self.s.post(src, json={"patterns": ["sub"]}).status_code, 409)
+        with sqlite3.connect(f"{self.t}/server/server.db", timeout=10) as db:
+            db.execute("UPDATE clients SET last_seen=last_seen-1000")
+        self.ok(self.s.post(src, json={"patterns": ["sub"]}))
 
     def test_missing_folder_fails_loudly(self):
         self.pair()

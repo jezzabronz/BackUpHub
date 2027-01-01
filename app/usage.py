@@ -87,7 +87,8 @@ def trash_size(top):
 class Usage:
     """Measuring reads every file's details, so it happens in the background, and only after something changed."""
 
-    def __init__(self, db, storage, readable_jobs, on_change, tidy=lambda cid: None):
+    def __init__(self, db, storage, readable_jobs, on_change, tidy=lambda cid: None, shelf=None):
+        self.shelf = shelf
         self.db, self.storage, self.readable_jobs, self.on_change, self.tidy = db, storage, readable_jobs, on_change, tidy
         self.todo, self.waiting, self.lock = queue.Queue(), set(), threading.Lock()
         self.closing = threading.Event()
@@ -171,13 +172,15 @@ class Usage:
         for r in self.db.q("SELECT DISTINCT job FROM sizes WHERE client=?", cid):
             if r["job"] not in {uid for uid, _, _ in jobs}:
                 self.db.q("DELETE FROM sizes WHERE client=? AND job=?", cid, r["job"])
+        if self.shelf:
+            self.shelf.measure(cid)
         self.db.q("UPDATE clients SET encrypted_bytes=? WHERE id=?", encrypted, cid)
         self._remember(cid, self.used(cid))
         self.on_change()
 
     def used(self, cid):
         """Bytes, or None before the first measurement."""
-        r = self.db.q("SELECT encrypted_bytes + (SELECT coalesce(sum(bytes), 0) FROM sizes WHERE client=c.id) AS n FROM clients c WHERE id=?", cid)
+        r = self.db.q("SELECT encrypted_bytes + (SELECT coalesce(sum(bytes), 0) FROM sizes WHERE client=c.id) + (SELECT coalesce(sum(bytes), 0) FROM compact WHERE client=c.id) AS n FROM clients c WHERE id=?", cid)
         return r[0]["n"] if r else None
 
     def parts(self, cid):
@@ -189,6 +192,8 @@ class Usage:
         sizes = {(s["job"], s["trash"]): s for s in self.db.q("SELECT job, snapshot=? AS trash, sum(bytes) AS n, count(*) AS backups FROM sizes WHERE client=? GROUP BY job, trash", TRASH, cid)}
         jobs = [j for j in self.readable_jobs(cid) if (j[0], 0) in sizes]
         out += [{"id": uid, "name": name, "bytes": sizes[uid, 0]["n"], "backups": sizes[uid, 0]["backups"]} for uid, name, _ in jobs]
+        out += [{"id": "compact-" + r["uid"], "name": r["name"] + (", compact" if r["name"] in {p["name"] for p in out} else ""), "bytes": r["bytes"], "backups": r["backups"]}
+                for r in self.db.q("SELECT uid, name, bytes, backups FROM compact WHERE client=? ORDER BY name, uid", cid)]
         trash = sum(s["n"] for (_, is_trash), s in sizes.items() if is_trash)
         return out + ([{"id": "trash", "name": "Trash can", "bytes": trash, "backups": None}] if trash else [])
 

@@ -26,12 +26,13 @@ class Restic:
     prefixed = True  # paths start with /host, as the client saw them
 
     def __init__(self, repo, password, cacert=None, cache_dir=None, connect_timeout=30, proxy=None):
+        """Without a password, the backups can be opened by anyone who can read the repository."""
         self.connect_timeout = connect_timeout
         # Secrets go through the environment so they never show in `ps`.
-        self.env = {**os.environ, "RESTIC_REPOSITORY": repo, "RESTIC_PASSWORD": password, "RESTIC_PROGRESS_FPS": "2"}
+        self.env = {**os.environ, "RESTIC_REPOSITORY": repo, "RESTIC_PROGRESS_FPS": "2", **({} if password is None else {"RESTIC_PASSWORD": password})}
         if proxy:
             self.env["HTTPS_PROXY"] = proxy
-        self.base = ["restic", "--json"]
+        self.base = ["restic", "--json", *(["--insecure-no-password"] if password is None else [])]
         if cacert:
             self.base += ["--cacert", cacert]
         self.base += ["--cache-dir", cache_dir] if cache_dir else ["--no-cache"]
@@ -56,15 +57,16 @@ class Restic:
         """restic retries for many minutes by itself, so find problems quickly first."""
         self._run("cat", "config", timeout=self.connect_timeout)
 
-    def backup(self, paths, excludes=(), on_progress=None, tag=None, skip=()):
-        """Returns (summary, warnings). Unreadable files are warnings, never silent. skip is exact folders, not patterns."""
+    def backup(self, paths, excludes=(), on_progress=None, tag=None, skip=(), root="", options=(), cwd=None):
+        """Returns (summary, warnings). Unreadable files are warnings, never silent. skip is exact folders, not patterns.
+        root is where the machine's files are seen from here, which whoever wrote the patterns does not know about."""
         self.check_connection()
-        args = [*self.base, "backup"]
+        args = [*self.base, "backup", *options]
         if tag:
             args += ["--tag", tag.replace(",", " ")]
-        for e in [*(re.sub(r"([\\*?\[])", r"\\\1", s) for s in skip), *excludes]:
+        for e in [*(re.sub(r"([\\*?\[])", r"\\\1", s) for s in skip), *(root + e if e.startswith("/") else e for e in excludes)]:
             args += ["--exclude", e]
-        p = subprocess.Popen([*args, "--", *paths], env=self.env, text=True,
+        p = subprocess.Popen([*args, "--", *paths], env=self.env, text=True, cwd=cwd,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         summary, messages, counted = None, [], False
         with p, _killed_on_error(p):

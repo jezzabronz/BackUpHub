@@ -5,8 +5,10 @@
 Incremental backups between Linux machines, set up entirely from a web page on each one, with Home Assistant alerts when something goes wrong.
 
 - **One install for every machine.** Choose in the browser whether it is a client, a server or both.
-- **Encrypted backups to another machine.** Files are encrypted before they leave. The backup server cannot read them, and a hacked client cannot delete old ones.
-- **Or readable backups, for your own server.** Dated folders of ordinary files on the server's disk that you can open without BackUpHub. Unchanged files take no extra space. You choose per job.
+- **Compact backups, for your own server.** Compressed, with identical data stored once, so a big file that changes a little takes little extra space. Browse them on the server's page without a key.
+- **Encrypted backups, for someone else's server.** Files are encrypted before they leave, and the backup server cannot read them.
+- **Or readable backups**: dated folders of ordinary files on the server's disk that you can open without BackUpHub. You choose per job, and a hacked client cannot delete old backups of any kind.
+- **Clean up**: delete files you now leave out from the old backups too, after seeing what would go.
 - **Schedules**, set per job in the browser.
 - **Live progress**: a progress bar and the file being backed up right now.
 - **Browse and restore from either machine**, as normal files and folders in the **Explorer** tab. Photos, videos, PDFs and text open in the page, with arrows to the next one. Text that has an older version can be compared with it, line by line. If the client dies, the server's page has a full recovery guide.
@@ -75,7 +77,7 @@ The container runs as root with read-only access to the whole filesystem, so tha
 1. On the client's page, open **Jobs** and choose **Add a job**. Name it, open a small folder and choose **Add this folder**, choose a schedule and save.
 2. Choose **Back up now** and wait for **Last run ok**. "Some files skipped" (a warning) means some files could not be read or changed during the copy.
 3. Choose **Browse and restore**, click a file and download it. **List** and **Icons** change how files are shown.
-4. On the **server's** page, open **Clients**, choose **Browse** beside **Encrypted backups** and enter the recovery key. This proves you could recover without the client.
+4. On the **server's** page, open **Clients** and choose **Browse** beside the job. If it is encrypted, choose **Browse** beside **Encrypted backups** and enter the recovery key. This proves you could recover without the client.
 
 ### Get a deleted file back
 
@@ -105,20 +107,41 @@ Anything older than 6 months is deleted for good. Choose **Show what would be de
 - The server cannot open encrypted backups, so it cannot thin them by itself. The client can, using the server's settings: under **Jobs** on its page, in **Old encrypted backups**, choose **Show what would be deleted**, or turn on **Delete old encrypted backups automatically**. The recovery key stays on the client.
 - After a client deletes encrypted backups, the server keeps a safety copy for 14 days that the client cannot reach, and **Put back deleted backups** returns them. So a hacked client still cannot destroy backups. The disk space is freed after those 14 days, and the client can delete again then.
 
+### Delete left-out files from old backups
+
+Leaving something out of a job only affects new backups. Older ones keep those files, and so does the trash can, because to BackUpHub they look deleted. To remove them there too:
+
+1. Leave them out of the job first, under **Edit**, or the next backup adds them again.
+2. On the server's page, open **Clients** and choose **Clean up**, then **Delete left-out files** beside the job. It suggests the patterns that the job leaves out now.
+3. Choose **Show what would be deleted** and read the list.
+4. Choose **Delete these for good**. This cannot be undone.
+
+This works for compact and readable backups. The server cannot open encrypted ones.
+
+**Leave out** patterns are one per line. A name such as `node_modules` or `*.tmp` matches anywhere, and a path such as `/home/me/.cache` matches only there.
+
 ### Read a file without restoring it
 
 Click a file, then **Open**. Its older versions have **Open** too. It opens in a new tab if a browser can show it: PDFs, pictures, video, audio, web pages, text, logs, settings and code. Web pages from a backup are shown without their scripts or linked files. Video and sound play from the start, and you may not be able to skip ahead. Office documents have to be downloaded.
 
-### Encrypted or readable?
+### Compact, encrypted or readable?
 
-| | Encrypted | Readable |
-|---|---|---|
-| On the server's disk | Unreadable without the recovery key | Normal files in `readable/MACHINE/JOB/DATE/` |
-| Best for | A server you do not fully control | Your own server |
-| Space | Only changed parts of files, compressed | Changed files are stored whole |
-| Browse on the server's page | With the recovery key, every time | With just the server login |
+| | Compact | Encrypted | Readable |
+|---|---|---|---|
+| Best for | Your own server | A server you do not fully control | Files you want to open without BackUpHub |
+| A file that changes a little | Only the changed parts | Only the changed parts | The whole file again |
+| The same data in several files | Stored once | Stored once | Stored each time, except on Btrfs and XFS |
+| Compressed | Yes | Yes | On Btrfs, and on ZFS if you turn it on |
+| On the server's disk | Needs BackUpHub or restic, but no key | Unreadable without the recovery key | Normal files in `readable/MACHINE/JOB/DATE/` |
+| Browse on the server's page | With just the server login | With the recovery key, every time | With just the server login |
 
-Both are encrypted on the way to the server. Encrypted is better for big files that change a little each time, such as VM disks. For readable backups, the server's disk needs a Linux filesystem such as ext4, Btrfs or ZFS. Before a readable backup starts, the server checks that it fits.
+All are encrypted on the way to the server. New jobs are compact unless you choose otherwise. Photos, music and video are already compressed, so they only get smaller where the same file is kept twice.
+
+**Compact backups have no password**, so they are as private as normal files: anyone who can use the server or its disk can open them. Data is shared between all of one machine's compact jobs, but not between machines.
+
+For readable backups, the server's disk needs a Linux filesystem such as ext4, Btrfs or ZFS. Before a readable backup starts, the server checks that it fits.
+
+**To change a readable job to compact**, choose **Edit** and set **Storage** to **Compact**. New backups are then compact, and the older ones stay in normal folders. To move those too, open **Clients** on the server's page and choose **Clean up**, then **Copy to compact storage**. The disk needs room for both for a while. Open some files from the copy to check it, then choose **Delete normal folders**. It first checks that every one of them has a compact copy.
 
 **To unencrypt a job later**, choose **Edit** and set **Storage** to **Readable, on the server**. New backups are then readable. Leave **Also unencrypt the backups already made** ticked to turn the older ones into dated folders too. This happens on the server at the start of the next backup, needs room for a full copy, and sends the recovery key to the server for that one use. The encrypted copies stay until you delete them: on the server's page, open the client with its recovery key and choose **Delete encrypted backups**. A client can never delete them.
 
@@ -163,7 +186,7 @@ Choose **Both** when you set it up, or use the button under **Settings** later. 
 
 It sends the newest backup of every job, and new jobs are included by themselves. The other server keeps its own dated history and trash can of them, so you can thin and restore them there as usual. They end in "(server copy)".
 
-- **Readable backups are readable on the other server too.** Encrypted ones stay encrypted. To open one from the copy, download its newest dated folder and use it as a [restic repository](#if-a-machine-dies) with the original client's recovery key.
+- **Readable backups are readable on the other server too.** Compact and encrypted ones are copied as they are. To open one from the copy, download its newest dated folder and use it as a [restic repository](#if-a-machine-dies) with the original client's recovery key. A compact one needs no key, only restic's `--insecure-no-password` option.
 - Copies are never copied again, so two servers can safely copy to each other.
 - An encrypted backup that is running during the copy may be incomplete in that copy. The next copy completes it, so choose a time when no backups run.
 
@@ -270,7 +293,7 @@ Open the server's page and choose **Recovery**. In short:
 - **Everything, to a disk or share:** mount it on the server under `/mnt`, then use **Restore everything**.
 - **A new machine:** install the client on it, choose **Replace this machine** on the server, and pair it using that code and the recovery key.
 - **The server's system disk died:** install BackUpHub again, choose **Store backups for other machines**, and pick the same disk and folder. Existing backups are found automatically.
-- **Without BackUpHub:** readable backups are normal folders under `readable` in the storage folder. Encrypted ones are ordinary restic repositories, and the recovery key is the password.
+- **Without BackUpHub:** readable backups are normal folders under `readable` in the storage folder. Encrypted ones are ordinary restic repositories, and the recovery key is the password. Compact ones are in the folders that end in `-compact`. They have no password, so add `--insecure-no-password` to each restic command (version 0.17 or newer), and use `latest` in place of `latest:/host`.
 
 ```bash
 sudo restic -r /path/to/backup-disk/backuphub/CLIENT_ID snapshots
@@ -333,8 +356,8 @@ Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media
 ## Security
 
 - Traffic is encrypted with TLS. Pairing and monitoring codes include the machine's certificate fingerprint, so an impostor is rejected.
-- Files are encrypted on the client. The server only sees the key if you enter it there to browse. It asks every time, keeps the key in memory for that browser only, and locks the backups again when you leave them, sign out, or do nothing for 30 minutes.
-- The client cannot overwrite backups on the server, and can only delete old encrypted ones after the server has made a [safety copy](#old-backups). Someone with root on the server can still delete them, but not read them.
+- Files in encrypted jobs are encrypted on the client. Compact and readable backups can be opened by anyone who can use the server or its disk. For encrypted ones, the server only sees the key if you enter it there to browse. It asks every time, keeps the key in memory for that browser only, and locks the backups again when you leave them, sign out, or do nothing for 30 minutes.
+- The client cannot overwrite backups on the server, and can only delete old encrypted ones after the server has made a [safety copy](#old-backups). Someone with root on the server can still delete them, but not read encrypted ones.
 - The client stores its recovery key, so anyone with root on the client, or its web password, can read its backups.
 
 ## Development
@@ -344,6 +367,7 @@ git clone https://github.com/jezzabronz/BackUpHub.git && cd BackUpHub
 docker build -t backuphub:dev .
 tests/run.sh        # app tests, in parallel
 tests/ui.sh /tmp    # both web pages in a real browser; saves screenshots
+tests/disks.sh      # sharing and compression on Btrfs and XFS; needs --privileged
 tests/ha.sh         # integration and alerts in a throwaway Home Assistant
 tests/tailnet.sh    # remote clients, with a throwaway Tailscale control server
 tests/install.sh    # the real docker-compose.yml; only where BackUpHub is not installed

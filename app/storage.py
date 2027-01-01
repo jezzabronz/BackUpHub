@@ -24,7 +24,7 @@ def _mark(path):
 
 def holds_backups(path):
     try:
-        return any(n == "readable" or (re.fullmatch("c[0-9a-f]{12}", n) and os.path.isfile(os.path.join(path, n, "config"))) for n in os.listdir(path))
+        return any(n == "readable" or (re.fullmatch("c[0-9a-f]{12}(-compact)?", n) and os.path.isfile(os.path.join(path, n, "config"))) for n in os.listdir(path))
     except OSError:
         return False
 
