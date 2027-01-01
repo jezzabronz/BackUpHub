@@ -9,7 +9,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Or readable backups, for your own server.** Dated folders of ordinary files on the server's disk that you can open without BackUpHub. Unchanged files take no extra space. You choose per job.
 - **Schedules**, set per job in the browser.
 - **Live progress**: a progress bar and the file being backed up right now.
-- **Browse and restore from either machine**, as normal files and folders in the **Explorer** tab. Photos, videos, PDFs and text open in the page, with arrows to the next one. If the client dies, the server's page has a full recovery guide.
+- **Browse and restore from either machine**, as normal files and folders in the **Explorer** tab. Photos, videos, PDFs and text open in the page, with arrows to the next one. Text that has an older version can be compared with it, line by line. If the client dies, the server's page has a full recovery guide.
 - **Remote clients**: back up from another network through Tailscale, built in, with no router ports to open.
 - **Servers can back up to other servers**, and one machine can be a server and a client at once.
 - **Quotas and graphs**: give each client its own share of the disk, and see what each backup uses, how it grows, and how recent backups went.
