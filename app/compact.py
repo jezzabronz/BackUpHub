@@ -99,8 +99,9 @@ def merge_trash(gone, engine, cache):
 class Shelf:
     """The server's side. Every method that changes something must only be called by one thread at a time for a client."""
 
-    def __init__(self, db, storage):
-        self.db, self.storage, self.making, self.raw = db, storage, threading.Lock(), {}
+    def __init__(self, db, storage, pinned=lambda cid, src: ()):
+        """pinned(client, job) is the ids of backups that are never deleted."""
+        self.db, self.storage, self.making, self.raw, self.pinned = db, storage, threading.Lock(), {}, pinned
 
     def path(self, cid):
         return os.path.join(self.storage, cid + END)
@@ -156,17 +157,27 @@ class Shelf:
         out = []
         for uid, (made, binned) in self._order(cid, self.job(cid, "").everything()).items():
             times = {s["id"]: t for t, s in made}
-            out.append({"uid": uid, "name": _name((made or binned)[-1][1]), "total": len(made), "backups": sorted(expired(times, keep), key=times.get),
+            out.append({"uid": uid, "name": _name((made or binned)[-1][1]), "total": len(made), "backups": sorted(expired(times, keep) - set(self.pinned(cid, PREFIX + uid)), key=times.get),
                         "trash": [s["id"] for t, s in binned if made and made[-1][0] - t > keep.longest], "times": times, "made": made, "binned": binned})
         return out
 
-    def tidy(self, cid, keep):
-        """Deletes backups that are no longer needed. Files that were deleted on the client go in the trash can first."""
+    def changes(self, cid):
+        """{uid: (ids of its backups, oldest first, and a function that compares two of them)}"""
+        repo = self.job(cid, "")
+        made = {uid: [s for _, s in made] for uid, (made, _) in self._order(cid, repo.everything()).items()} if self.exists(cid) else {}
+        files = {s["id"]: (s.get("summary") or {}).get("total_files_processed", 0) for l in made.values() for s in l}
+        return {uid: ([s["id"] for s in l], lambda old, new: ([p for p, what in repo.diff(old, new) if what != "new"], files[old])) for uid, l in made.items()}
+
+    def tidy(self, cid, keep, hold=()):
+        """Deletes backups that are no longer needed, but none of the jobs in hold. Files that were deleted on the client go
+        in the trash can first."""
         if not self.exists(cid) or not keep.enabled:
             return 0
         repo, gone = self.job(cid, ""), []
         repo._run("unlock")  # only locks left behind by something that was cut off
         for j in self.old(cid, keep):
+            if j["uid"] in hold:
+                continue
             made = j["made"]
             for (_, s), (when, after) in zip(made, made[1:]):
                 if s["id"] in j["backups"]:
@@ -243,7 +254,7 @@ class Shelf:
             self.db.q("INSERT INTO compact VALUES(?,?,?,?,?)", *r)
 
     def leave_out(self, cid, uid, patterns, go=False, on_progress=lambda text: None):
-        """The same as Readable.leave_out."""
+        """The same as Readable.leave_out, and with go also the new ids of backups, as renamed."""
         repo, before = self.job(cid, uid), tree_size(self.path(cid))
         args = ["rewrite", "--tag", "job:" + uid, "--tag", "trash:" + uid, *(x for p in patterns for x in ("--exclude", p.rstrip("/").removesuffix("/***")))]
         repo._run("unlock")
@@ -272,16 +283,20 @@ class Shelf:
                             sizes[p] += node.get("size") or 0
             return {"backups": len(found), "bytes": sum(sizes.values()), "total": len(items), "before_compression": True,
                     "items": [{"path": p, "bytes": sizes[p]} for p in sorted(items, key=lambda p: (-sizes[p], p))[:200]]}
+        renamed = {}
         if found:
             # Rewritten backups get new ids, and must keep the time that the server trusts.
             seen, key = self._seen(cid, repo.everything()), lambda s: (s["time"], tuple(s.get("tags") or []))
-            times = {key(s): seen[s["id"]] for s in repo.everything()}
+            old = {key(s): s["id"] for s in repo.everything()}
+            times = {k: seen[i] for k, i in old.items()}
             on_progress(f"Cleaning {len(found)} backups")
             repo._run(*args, "--forget")
-            self._remember(cid, {s["id"]: times[key(s)] for s in repo.everything() if key(s) in times})
+            new = {key(s): s["id"] for s in repo.everything()}
+            self._remember(cid, {i: times[k] for k, i in new.items() if k in times})
+            renamed = {old[k]: i for k, i in new.items() if old.get(k, i) != i}
             on_progress("Freeing the space")
             self.prune(cid)
-        return {"backups": len(found), "bytes": max(0, before - tree_size(self.path(cid))), "total": len(items), "items": []}
+        return {"backups": len(found), "bytes": max(0, before - tree_size(self.path(cid))), "total": len(items), "items": [], "renamed": renamed}
 
     def convert(self, cid, uid, name, store, on_progress=lambda text: None):
         """Copies a job's normal folders, and its trash can, into compact storage. The folders are left alone. Returns how many

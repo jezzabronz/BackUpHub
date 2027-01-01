@@ -17,11 +17,15 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Quotas and graphs**: give each client its own share of the disk, and see what each backup uses, how it grows, and how recent backups went.
 - **Trash can** for each job: deleted files stay restorable for 6 months, or as long as you choose.
 - **Old backups thinned out** to daily, weekly and monthly ones, by the server only.
+- **Proof that it works**: every week it reads some files back and compares them with the originals, and the server reads its whole disk again every 30 days to find damaged data.
+- **Databases copied safely**: SQLite, and PostgreSQL, MySQL and MariaDB in Docker.
+- **A warning when far more files change than usual**, which can be ransomware. Old backups are then kept until you have looked.
+- **Keep forever**: mark a backup that must never be thinned out.
 - **Phone alerts** for failed or overdue backups, lost connections and low storage.
 
 Built on [restic](https://restic.net), its [REST server](https://github.com/restic/rest-server) and rsync.
 
-> **Early software.** Test a restore before you rely on it. It does not take database or VM snapshots yet: copying a running database or VM may not give a usable backup, so back up a dump or snapshot instead.
+> **Early software.** Test a restore before you rely on it. Copying a running virtual machine may not give a usable backup, so back up a snapshot of it instead. Databases other than [these](#databases) need a dump of their own too.
 >
 > Do not open its ports to the internet. To reach a server on another network, use [Tailscale](#remote-clients).
 
@@ -106,6 +110,41 @@ Anything older than 6 months is deleted for good. Choose **Show what would be de
 - A client cannot change these settings or delete anything.
 - The server cannot open encrypted backups, so it cannot thin them by itself. The client can, using the server's settings: under **Jobs** on its page, in **Old encrypted backups**, choose **Show what would be deleted**, or turn on **Delete old encrypted backups automatically**. The recovery key stays on the client.
 - After a client deletes encrypted backups, the server keeps a safety copy for 14 days that the client cannot reach, and **Put back deleted backups** returns them. So a hacked client still cannot destroy backups. The disk space is freed after those 14 days, and the client can delete again then.
+
+### Keep a backup forever
+
+Choose **Browse and restore**, pick the backup under **Backup from**, then **Keep forever**. You can add a note, such as "before the move". It is then never thinned out. **Clean up** still removes the files you tell it to, from this backup too.
+
+It can be undone on the server's page. A client can only undo it for encrypted backups, so a hacked client cannot let go of the others.
+
+### When far more files change than usual
+
+If at least 500 files were changed or deleted since the backup before, and that is far more than usual for the job, you get a warning on the page and through your [phone alerts](#3-home-assistant-and-phone-alerts). It can be ransomware, a folder deleted by mistake, or nothing at all. Files that you have just left out of the job do not count.
+
+Backups go on, but none of that job's old backups are deleted until you choose **This is fine**. That is on the server's page, or on the client's page under **Jobs** for an encrypted job. Choose **See what changed** first.
+
+### Is the backup any good?
+
+- **Test restores.** After a backup, once a week, the client reads up to 20 random files back from the server and compares them with the originals. The result is shown under **Jobs**, and a failed test is a problem that you are alerted about. **Test a restore** does it now. It samples, so it is no replacement for trying a real restore once.
+- **Disk checks.** The server reads what it stores again, a little each day, and gets through everything in about 30 days. It can tell if encrypted data is damaged without the key. Files in normal folders are compared with how they were when the server first read them, so damage from before that is not found. See **Storage** on the server's page.
+
+If damage is found, the disk may be failing. Move to another disk, and make new backups there.
+
+### Databases
+
+Copying the files of a database while a program uses it can give a copy that does not open. With **Make safe copies of databases first** on a job, which is on for new jobs, BackUpHub makes a proper copy of each one before the backup:
+
+- **SQLite** databases in the job's folders, with names that end in `.db`, `.db3`, `.sqlite` or `.sqlite3`.
+- **PostgreSQL, MySQL and MariaDB** servers that run in Docker on this machine, wherever their files are. Turn this on under **Settings**, in **Databases in Docker**. It runs the database's own export program in the container, with the password the container already has. Using Docker is as powerful as being the administrator of the machine, so it is off until you allow it.
+
+The copies are in the backup under `data/exports` in BackUpHub's own folder, such as `/home/me/backuphub/data/exports`. They also take up room there, on the client's own disk. If a database cannot be copied, the backup still runs and ends with a warning.
+
+To put one back, restore the file and stop the program that uses it. For SQLite, replace the database with the copy, and delete any files beside it that end in `-wal` or `-shm`. For the others, load the `.sql` file into the running container:
+
+```bash
+docker exec -i CONTAINER sh -c 'mariadb -u root -p"$MARIADB_ROOT_PASSWORD"' < CONTAINER.sql   # or mysql, with MYSQL_ROOT_PASSWORD
+docker exec -i CONTAINER sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d postgres' < CONTAINER.sql
+```
 
 ### Delete left-out files from old backups
 
@@ -249,6 +288,9 @@ You need the [Home Assistant app](https://companion.home-assistant.io) on your p
 | Backup failed | The last finished run failed |
 | Backup overdue | No good backup 2 hours after one was due |
 | Server unreachable | The client has not reached it for 10 minutes |
+| Test restore failed | Files did not come back from a backup as they should |
+| Unusual change | Far more files than usual changed or disappeared |
+| Damaged data | The server's disk gave back something else than was stored |
 | Client missing | The server has not heard from it for 10 minutes (add the server to get this) |
 | Storage low | The server's disk is 85% full. Change it under **Settings** on the server's page |
 | Quota nearly full, or full | 90% and 100% of the client's [quota](#quotas) |
@@ -360,6 +402,9 @@ Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media
 - The client cannot overwrite backups on the server, and can only delete old encrypted ones after the server has made a [safety copy](#old-backups). Someone with root on the server can still delete them, but not read encrypted ones.
 - The client stores its recovery key, so anyone with root on the client, or its web password, can read its backups.
 
+- With **Databases in Docker** turned on, someone who breaks into BackUpHub on that machine could control all of its containers.
+- The server never sees the file names of encrypted jobs. Their errors only say to look on the client's own page.
+
 ## Development
 
 ```bash
@@ -368,6 +413,7 @@ docker build -t backuphub:dev .
 tests/run.sh        # app tests, in parallel
 tests/ui.sh /tmp    # both web pages in a real browser; saves screenshots
 tests/disks.sh      # sharing and compression on Btrfs and XFS; needs --privileged
+tests/databases.sh  # safe copies of real databases in throwaway containers
 tests/ha.sh         # integration and alerts in a throwaway Home Assistant
 tests/tailnet.sh    # remote clients, with a throwaway Tailscale control server
 tests/install.sh    # the real docker-compose.yml; only where BackUpHub is not installed

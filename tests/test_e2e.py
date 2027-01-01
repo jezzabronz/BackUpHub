@@ -60,7 +60,7 @@ class E2E(unittest.TestCase):
 
     def run_job(self, jid):
         run = self.ok(self.c.post(f"/client/jobs/{jid}/run"))["run"]
-        for _ in range(200):
+        for _ in range(600):
             r = next(r for r in self.ok(self.c.get("/client"))["runs"] if r["id"] == run)
             if r["status"] != "running":
                 return r
@@ -434,6 +434,96 @@ class E2E(unittest.TestCase):
         self.until(lambda: self.s.post(f"/server/sources/{csrc}/leave-out", json={"patterns": ["été*"]}).status_code, lambda n: n == 200)
         t = self.until(lambda: next(t for t in self.ok(self.s.get("/server/tasks")) if t["src"] == csrc), lambda t: t["status"] != "running")
         self.assertEqual((t["status"], t["result"]["backups"], t["result"]["items"][0]["path"]), ("ok", 4, "/docs/sub/été #1.txt"), t)
+
+    def keep_and_prove(self, kind):
+        """Keep forever and the test restore, through both pages"""
+        self.pair()
+        self.until(lambda: self.ok(self.c.get("/client")), lambda d: d["can_pin"])
+        time.sleep(1.1)  # so that the originals are older than the backup, and can be compared
+        jid = self.ok(self.c.post("/client/jobs", json={"name": "Home", "kind": kind, "paths": ["/docs"]}))["id"]
+        r = self.run_job(jid)
+        self.assertEqual(r["status"], "ok", r)
+        status = self.ok(self.c.get("/client"))["status"][str(jid)]
+        self.assertEqual((status["proof"]["ok"], status["proof"]["files"], status["proof"]["compared"]), (True, 1, 1), status)
+        self.assertTrue(self.ok(self.c.post(f"/client/jobs/{jid}/prove"))["ok"])
+        self.client_on_server(lambda c: (json.loads(c["last_status"] or "[]") or [{}])[0].get("proof"))
+        mine = f"/client/sources/{jid}"
+        pin = {"snapshot": r["snapshot"], "note": "before the move"}
+        self.ok(self.c.put(f"{mine}/pin", json=pin))
+        self.assertEqual([s["pinned"] for s in self.ok(self.c.get(f"{mine}/snapshots"))], ["before the move"])
+        self.assertEqual(self.c.put(f"{mine}/pin", json={"snapshot": "0" * 64}).status_code, 404)
+        client = self.ok(self.s.get("/server"))["clients"][0]
+        let_go = self.c.put(f"{mine}/pin", json={**pin, "keep": False})
+        if kind == "encrypted":
+            self.ok(let_go)
+        else:  # a hacked client must not be able to
+            self.assertEqual(let_go.status_code, 403, let_go.text)
+            theirs = f"/server/sources/{client['id']}.{client['readable'][0]['id']}"
+            self.assertEqual([s["pinned"] for s in self.ok(self.s.get(f"{theirs}/snapshots"))], ["before the move"])
+            self.ok(self.s.put(f"{theirs}/pin", json={**pin, "keep": False}))
+        self.assertEqual([s["pinned"] for s in self.ok(self.c.get(f"{mine}/snapshots"))], [None])
+        self.assertEqual(httpx.get("https://127.0.0.1:9443/api/agent/pins", verify=False).status_code, 401)
+        # A backup that does not come back whole is a problem of its own, on both machines.
+        if kind == "readable":
+            store = f"{self.t}/storage/readable"
+            for d, _, files in os.walk(store):
+                for f in files:
+                    s = os.stat(f"{d}/{f}")
+                    with open(f"{d}/{f}", "r+b") as x:
+                        x.write(b"X")
+                    os.utime(f"{d}/{f}", ns=(s.st_atime_ns, s.st_mtime_ns))
+            self.assertFalse(self.ok(self.c.post(f"/client/jobs/{jid}/prove"))["ok"])
+            self.assertIn("test restore of Home failed", self.monitor(self.c)()["problems"][0])
+            self.until(self.monitor(self.s), lambda d: any("test restore of Home on home failed" in p for p in d["problems"]))
+
+    def test_keep_and_prove_encrypted(self):
+        self.keep_and_prove("encrypted")
+
+    def test_keep_and_prove_compact(self):
+        self.keep_and_prove("compact")
+
+    def test_keep_and_prove_readable(self):
+        self.keep_and_prove("readable")
+
+    def unusual(self, kind):
+        self.pair()
+        os.makedirs(f"{self.t}/host/docs/many/left")
+        for i in range(1200):
+            with open(f"{self.t}/host/docs/many/{'left/' if i % 2 else ''}{i}", "w") as f:
+                f.write(str(i))
+        job = {"name": "Home", "kind": kind, "paths": ["/docs"]}
+        jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        # Leaving a folder out on purpose makes its files disappear too, but that is no surprise.
+        self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "excludes": ["left"]}))
+        time.sleep(1.1)
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        time.sleep(2)
+        self.assertEqual(self.monitor(self.c)()["problems"], [])
+        for i in range(0, 1200, 2):
+            os.rename(f"{self.t}/host/docs/many/{i}", f"{self.t}/host/docs/many/{i}.locked")
+        time.sleep(1.1)
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        found = self.until(self.monitor(self.c), lambda d: d["problems"])["problems"]
+        self.assertIn("600 files changed or disappeared in Home", found[0])
+        if kind == "encrypted":
+            self.assertEqual(len(self.ok(self.c.get("/client"))["unusual"]), 1)
+            self.ok(self.c.post(f"/client/jobs/{jid}/fine"))
+        else:
+            client = self.client_on_server(lambda c: c["unusual"])
+            self.until(self.monitor(self.s), lambda d: any("600 files" in p for p in d["problems"]))
+            self.ok(self.s.post(f"/server/sources/{client['id']}.{client['unusual'][0]['src']}/fine"))
+            self.assertEqual(self.ok(self.s.get("/server"))["clients"][0]["unusual"], [])
+        self.until(self.monitor(self.c), lambda d: not d["problems"])
+
+    def test_unusual_encrypted(self):
+        self.unusual("encrypted")
+
+    def test_unusual_compact(self):
+        self.unusual("compact")
+
+    def test_unusual_readable(self):
+        self.unusual("readable")
 
     def test_viewing_readable(self):
         self.viewing("readable")
