@@ -12,7 +12,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Browse and restore from either machine**, as normal files. If the client dies, the server's page has a full recovery guide.
 - **Remote clients**: back up from another network through Tailscale, built in, with no router ports to open.
 - **Servers can back up to other servers**, and one machine can be a server and a client at once.
-- **Quotas and graphs**: give each client its own share of the disk, and see how it fills up over time.
+- **Quotas and graphs**: give each client its own share of the disk, and see what each backup uses, how it grows, and how recent backups went.
 - **Trash can** for each job: deleted files stay restorable for 6 months, or as long as you choose.
 - **Old backups thinned out** to daily, weekly and monthly ones, by the server only.
 - **Phone alerts** for failed or overdue backups, lost connections and low storage.
@@ -58,7 +58,7 @@ Open `https://MACHINE_ADDRESS:8443`. Your browser warns about the certificate be
 - **Back up this machine** (a client). Paste the pairing code, and **save the recovery key somewhere other than this machine**, such as a password manager and a printed copy. If you lose this machine and the key, nobody can open its encrypted backups.
 - **Both**. See [Server and client on one machine](#server-and-client-on-one-machine).
 
-You can leave the steps at any time with **Finish later**, and add the other role later at the bottom of the page.
+You can leave the steps at any time with **Finish later**, and add the other role later under **Settings**.
 
 **The backup disk.** Disks mounted under `/mnt` or `/media` are listed. For a disk mounted anywhere else, put its folder in `~/backuphub/.env` and run `docker compose up -d` again:
 
@@ -72,10 +72,10 @@ The container runs as root with read-only access to the whole filesystem, so tha
 
 ## 2. Create a backup and test it
 
-1. On the client's page, under **Add a job**, name it, open a small folder and choose **Add this folder**, choose a schedule and save.
+1. On the client's page, open **Jobs** and choose **Add a job**. Name it, open a small folder and choose **Add this folder**, choose a schedule and save.
 2. Choose **Back up now** and wait for **Last run ok**. "Some files skipped" (a warning) means some files could not be read or changed during the copy.
 3. Choose **Browse and restore**, click a file and download it. **List** and **Icons** change how files are shown.
-4. On the **server's** page, choose **Browse and restore** and enter the recovery key. This proves you could recover without the client.
+4. On the **server's** page, open **Clients**, choose **Browse** beside **Encrypted backups** and enter the recovery key. This proves you could recover without the client.
 
 ### Get a deleted file back
 
@@ -91,7 +91,7 @@ You get one version per backup, so a file saved twice between two backups keeps 
 
 ### Old backups
 
-On the server's page, choose **Old backups** beside a client. By default the server keeps:
+On the server's page, open **Clients** and choose **Old backups** on a client's card. By default the server keeps:
 
 - every backup from the last 2 days
 - then the last one of each day for 14 days, each week for 8 weeks and each month for 6 months
@@ -102,7 +102,7 @@ Anything older than 6 months is deleted for good. Choose **Show what would be de
 - This is on for new clients. Clients from before version 0.7 keep everything until you turn it on.
 - Ages count back from the newest backup of each job. A machine that has been off for a year still has its history, and the newest backup is never deleted.
 - A client cannot change these settings or delete anything.
-- The server cannot open encrypted backups, so it cannot thin them by itself. The client can, using the server's settings: on its page, under **Old encrypted backups**, choose **Show what would be deleted**, or turn on **Delete old encrypted backups automatically**. The recovery key stays on the client.
+- The server cannot open encrypted backups, so it cannot thin them by itself. The client can, using the server's settings: under **Jobs** on its page, in **Old encrypted backups**, choose **Show what would be deleted**, or turn on **Delete old encrypted backups automatically**. The recovery key stays on the client.
 - After a client deletes encrypted backups, the server keeps a safety copy for 14 days that the client cannot reach, and **Put back deleted backups** returns them. So a hacked client still cannot destroy backups. The disk space is freed after those 14 days, and the client can delete again then.
 
 ### Read a file without restoring it
@@ -153,13 +153,13 @@ The server still needs an address under **Storage**, even if every client is rem
 
 One machine can store backups for others and also back up to another server. Use this to keep a second copy of your backups somewhere else, or to have two machines back each other up.
 
-Choose **Both** when you set it up, or use the button at the bottom of the page later. What was there first keeps its page on port 8443, its login and its settings. The new page is on port 8444 and starts with the same password. Each page links to the other. Connect each one to Home Assistant, and to Tailscale if you use it, separately.
+Choose **Both** when you set it up, or use the button under **Settings** later. What was there first keeps its page on port 8443, its login and its settings. The new page is on port 8444 and starts with the same password. Each page links to the other. Connect each one to Home Assistant, and to Tailscale if you use it, separately.
 
 ### Copy a server's backups to another server
 
 1. Set the machine up as a server and a client, as above.
 2. On its **client** page, pair it with the other server.
-3. Under **Copy this server's backups to the other server**, choose a schedule and **Save copy job**.
+3. Under **Jobs**, in **Copy this server's backups to the other server**, choose a schedule and **Save copy job**.
 
 It sends the newest backup of every job, and new jobs are included by themselves. The other server keeps its own dated history and trash can of them, so you can thin and restore them there as usual. They end in "(server copy)".
 
@@ -169,7 +169,7 @@ It sends the newest backup of every job, and new jobs are included by themselves
 
 ### Quotas
 
-A quota limits how much of the server's disk one client may use. Set it when you add the client, or later with **Quota and privacy** beside its name on the server's page. Leave it blank for no limit.
+A quota limits how much of the server's disk one client may use. Set it when you add the client, or later with **Quota and privacy** on its card, under **Clients** on the server's page. Leave it blank for no limit.
 
 - The client sees its own quota and a graph of its use, and nothing about the server's disk or other clients. Home Assistant shows the quota as that client's backup storage.
 - At **90%** the client warns you, on its page and through its own phone alerts.
@@ -198,7 +198,7 @@ Add the **client**: it reports its jobs, whether it can reach the server, and th
 
 ### Connect it
 
-1. On the BackUpHub page, under **Monitoring and phone alerts**, choose **Create connection code** and copy it. The code can only read status.
+1. On the BackUpHub page, open **Settings**, and under **Monitoring and phone alerts** choose **Create connection code** and copy it. The code can only read status.
 2. In Home Assistant, go to **Settings > Devices & services > Add integration** and choose **BackUpHub**.
 3. Enter the machine's address, such as `192.168.1.10`, and paste the code.
 
@@ -227,7 +227,7 @@ You need the [Home Assistant app](https://companion.home-assistant.io) on your p
 | Backup overdue | No good backup 2 hours after one was due |
 | Server unreachable | The client has not reached it for 10 minutes |
 | Client missing | The server has not heard from it for 10 minutes (add the server to get this) |
-| Storage low | The server's disk is 85% full. Change it on the server's page |
+| Storage low | The server's disk is 85% full. Change it under **Settings** on the server's page |
 | Quota nearly full, or full | 90% and 100% of the client's [quota](#quotas) |
 | Tailscale not connected | For 10 minutes, if this machine uses it. Also 14 days before its login ends, if its key had no tag |
 | Storage service stopped | It is restarted automatically. You hear about it if it stays down |
@@ -264,9 +264,9 @@ You see their machine and job names, times, results and space used, but not thei
 
 ## If a machine dies
 
-Open the server's page and choose **Open the recovery guide**. In short:
+Open the server's page and choose **Recovery**. In short:
 
-- **A few files:** choose **Browse and restore**, enter the recovery key and download them.
+- **A few files:** open **Clients**, choose **Browse** beside **Encrypted backups**, enter the recovery key and download them.
 - **Everything, to a disk or share:** mount it on the server under `/mnt`, then use **Restore everything**.
 - **A new machine:** install the client on it, choose **Replace this machine** on the server, and pair it using that code and the recovery key.
 - **The server's system disk died:** install BackUpHub again, choose **Store backups for other machines**, and pick the same disk and folder. Existing backups are found automatically.

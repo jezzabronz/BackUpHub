@@ -180,6 +180,18 @@ class Usage:
         r = self.db.q("SELECT encrypted_bytes + (SELECT coalesce(sum(bytes), 0) FROM sizes WHERE client=c.id) AS n FROM clients c WHERE id=?", cid)
         return r[0]["n"] if r else None
 
+    def parts(self, cid):
+        """What the space goes to, in an order that stays the same. Empty before the first measurement."""
+        r = self.db.q("SELECT encrypted_bytes FROM clients WHERE id=?", cid)
+        if not r or r[0]["encrypted_bytes"] is None:
+            return []
+        out = [{"id": "encrypted", "name": "Encrypted backups", "bytes": r[0]["encrypted_bytes"], "backups": None}] if r[0]["encrypted_bytes"] else []
+        sizes = {(s["job"], s["trash"]): s for s in self.db.q("SELECT job, snapshot=? AS trash, sum(bytes) AS n, count(*) AS backups FROM sizes WHERE client=? GROUP BY job, trash", TRASH, cid)}
+        jobs = [j for j in self.readable_jobs(cid) if (j[0], 0) in sizes]
+        out += [{"id": uid, "name": name, "bytes": sizes[uid, 0]["n"], "backups": sizes[uid, 0]["backups"]} for uid, name, _ in jobs]
+        trash = sum(s["n"] for (_, is_trash), s in sizes.items() if is_trash)
+        return out + ([{"id": "trash", "name": "Trash can", "bytes": trash, "backups": None}] if trash else [])
+
     def left(self, cid):
         """Bytes this client may still add, or None without a quota."""
         r = self.db.q("SELECT quota FROM clients WHERE id=?", cid)

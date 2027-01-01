@@ -478,7 +478,9 @@ class E2E(unittest.TestCase):
         for j in jobs:
             self.assertEqual(self.run_job(j)["status"], "ok")
         self.assertEqual(len(self.ok(self.c.get("/client/usage"))[0]), 2)
-        self.assertEqual(httpx.get("https://127.0.0.1:9443/api/agent/usage", verify=False).status_code, 401)
+        self.assertGreater(sum(p["bytes"] for p in self.ok(self.c.get("/client/parts"))), 0)
+        for private in ("usage", "parts"):
+            self.assertEqual(httpx.get(f"https://127.0.0.1:9443/api/agent/{private}", verify=False).status_code, 401)
         self.assertEqual(httpx.get("https://127.0.0.1:9443/api/state", verify=False).json()["version"], None)
 
     def test_old_backups(self):
