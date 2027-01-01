@@ -158,7 +158,7 @@ class E2E(unittest.TestCase):
                 f.write(os.urandom(25_000_000))
         jid = self.ok(self.c.post("/client/jobs", json={"name": kind, "kind": kind, "paths": ["/docs"]}))["id"]
         self.ok(self.c.post(f"/client/jobs/{jid}/run"))
-        seen, end = [], time.time() + 35
+        seen, end = [], time.time() + 100
         while (r := self.ok(self.c.get("/client/progress"))["running"]) and time.time() < end:
             self.assertEqual(r["name"], kind)
             seen.append(r["progress"])

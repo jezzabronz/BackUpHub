@@ -138,7 +138,9 @@ def build(data, require, port, web_cert_path):
                 done, total = p["bytes_done"], p["bytes_total"]
                 progress[run] = {**p, "percent": min(99, int(100 * done / total)) if total else None, "step": f"Copying {n} of {len(todo)}: {shown}"}
             try:
-                warnings += [f"{shown}: {w}" for w in send_folder(uid, name, folder, tunnel.rules(["/"], [], []), on_progress)[1]]
+                # Restic's locks come and go all the time, and mean nothing in a copy.
+                locks = ["/locks/*"] if os.path.isfile(os.path.join(folder, "config")) else []
+                warnings += [f"{shown}: {w}" for w in send_folder(uid, name, folder, tunnel.rules(["/"], locks, []), on_progress)[1]]
             except Exception as e:
                 failed.append(f"{shown}: {getattr(e, 'detail', None) or e or type(e).__name__}")
         if failed:

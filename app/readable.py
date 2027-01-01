@@ -114,7 +114,8 @@ class Readable:
         old = self.snapshots()
         if os.path.lexists(partial):  # left by a crash or power cut
             shutil.rmtree(partial)
-        args = ["rsync", "-aHAX", "--numeric-ids", "--timeout=600"]
+        # Without the filters, rsync takes away the setting that has Btrfs compress a folder, because the original lacks it.
+        args = ["rsync", "-aHAX", "--numeric-ids", "--timeout=600", "--filter=-x system.*", "--filter=-x btrfs.*"]
         if old:
             args.append("--link-dest=" + os.path.abspath(os.path.join(self.root, old[-1])))
         files, size, new = self._count(args, source)
