@@ -1,6 +1,7 @@
 """Server role: approves clients and stores their backups."""
 import asyncio
 import base64
+import datetime
 import hashlib
 import json
 import os
@@ -19,7 +20,8 @@ from .tailnet import Tailnet
 from .browser import Browser, chunks, guarded
 from .core import DB, digest
 from .encrypted import Restic
-from .readable import Readable
+from .readable import IN_TRASH, Readable
+from .retention import Keep, expired
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS invites(secret TEXT PRIMARY KEY, name TEXT, expires REAL, client TEXT);
@@ -126,7 +128,7 @@ def build(data, require, port, web_cert):
     store_port = int(os.environ.get("HUB_STORE_PORT", "8200"))
     db = DB(os.path.join(data, "server.db"), SCHEMA)
     for table, column, kind in (("invites", "quota", "INTEGER"), ("clients", "quota", "INTEGER"), ("clients", "quota_base", "INTEGER"),
-                                ("clients", "encrypted_bytes", "INTEGER")):
+                                ("clients", "encrypted_bytes", "INTEGER"), ("clients", "keep", "TEXT")):
         if column not in {c["name"] for c in db.q(f"PRAGMA table_info({table})")}:
             db.q(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
     store = Store(db, data, storage, store_port)
@@ -155,7 +157,31 @@ def build(data, require, port, web_cert):
             store.blocked = over
             store.restart()
 
-    space = usage.Usage(db, storage, readable_jobs, enforce)
+    receiving, converting, reading = {}, set(), {}
+
+    def keep_for(cid):
+        """Clients from before this existed have nothing removed until someone turns it on."""
+        r = db.q("SELECT keep FROM clients WHERE id=?", cid)
+        return Keep(**json.loads(r[0]["keep"])) if r and r[0]["keep"] else Keep(enabled=False)
+
+    def removable(folder, keep):
+        store = Readable(folder)
+        return sorted(expired(store.times(), keep)), [IN_TRASH + d for d in store.old_trash(keep.longest)]
+
+    def tidy(cid):
+        keep = keep_for(cid)
+        for uid, _, folder in readable_jobs(cid):
+            if (cid, uid) in converting:
+                continue
+            # Always before anything is removed, so that the last copy of a deleted file is never lost with it.
+            Readable(folder).collect_trash()
+            if keep.enabled and not reading.get((cid, uid)) and not any(r["status"] == "running" for r in browser.restores):
+                backups, trash = removable(folder, keep)
+                Readable(folder).remove([*backups, *trash])
+                if backups or trash:
+                    print(f"Removed {len(backups)} old backups and {len(trash)} dates from the trash can in {folder}", flush=True)
+
+    space = usage.Usage(db, storage, readable_jobs, enforce, tidy)
     space.start()
     tailnet = Tailnet(data, "server")
 
@@ -237,6 +263,38 @@ def build(data, require, port, web_cert):
                              "readable": [{"id": i, "name": n} for i, n, _ in readable_jobs(c["id"])]}
                             for c in db.q("SELECT id,name,created,last_seen,last_status,revoked,quota FROM clients ORDER BY name")]}
 
+    @ui.get("/server/clients/{cid}/keep")
+    def show_keep(cid: str):
+        client_row(cid)
+        return keep_for(cid)
+
+    @ui.post("/server/clients/{cid}/keep/preview")
+    def preview_keep(cid: str, body: Keep):
+        """What these settings would delete now. Changes nothing."""
+        client_row(cid)
+        out = []
+        for uid, name, folder in readable_jobs(cid):
+            Readable(folder).collect_trash() if (cid, uid) not in converting else None
+            backups, trash = removable(folder, body)
+            out.append({"name": name, "total": len(Readable(folder).snapshots()), "backups": backups, "trash": len(trash)})
+        return out
+
+    @ui.put("/server/clients/{cid}/keep")
+    def set_keep(cid: str, body: Keep):
+        client_row(cid)
+        db.q("UPDATE clients SET keep=? WHERE id=?", body.model_dump_json(), cid)
+        space.request(cid)
+        return {"ok": True}
+
+    @ui.get("/server/sources/{cid}/old")
+    def old_encrypted(cid: str):
+        """Encrypted backups that the same settings would delete. The server has no key, so someone must do it by hand."""
+        client_row(cid)
+        jobs, keep = {}, keep_for(cid)
+        for s in guarded(engine_for(cid).listing, browser.outside):
+            jobs.setdefault((s["name"], tuple(s["paths"])), {})[s["id"]] = datetime.datetime.fromtimestamp(s["time"])
+        return [i for times in jobs.values() for i in expired(times, keep)]
+
     @ui.get("/server/usage")
     def usage_history():
         return {"disk": space.history(""), "clients": {c["id"]: space.history(c["id"]) for c in db.q("SELECT id FROM clients")}}
@@ -293,9 +351,9 @@ def build(data, require, port, web_cert):
         cid, pw, token = rows[0]["client"] or "c" + secrets.token_hex(6), secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         sha = base64.b64encode(hashlib.sha1(pw.encode()).digest()).decode()
         # A machine that takes over from another keeps the quota it had.
-        db.q("INSERT INTO clients(id,name,pw_sha1,token,created,quota,encrypted_bytes) VALUES(?,?,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET "
+        db.q("INSERT INTO clients(id,name,pw_sha1,token,created,quota,encrypted_bytes,keep) VALUES(?,?,?,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET "
              "pw_sha1=excluded.pw_sha1, token=excluded.token, revoked=0",
-             cid, rows[0]["name"], sha, digest(token), time.time(), rows[0]["quota"])
+             cid, rows[0]["name"], sha, digest(token), time.time(), rows[0]["quota"], Keep().model_dump_json())
         store.restart()
         with open(store.cert) as f:
             return {"id": cid, "password": pw, "token": token, "store_port": store_port, "store_cert": f.read()}
@@ -306,8 +364,6 @@ def build(data, require, port, web_cert):
         if not rows:
             raise HTTPException(401, "Unknown client")
         return rows[0]
-
-    receiving, converting = {}, set()
 
     def job_store(client, uid, name):
         known = [f for i, _, f in readable_jobs(client["id"]) if i == uid]
@@ -371,17 +427,29 @@ def build(data, require, port, web_cert):
     def readable_diff(uid: str, snap: str, old: str, request: Request):
         return guarded(readable(agent(request)["id"], uid).diff, old, snap)
 
+    @public.get("/readable/{uid}/trash")
+    def readable_trash(uid: str, path: str, request: Request):
+        return guarded(readable(agent(request)["id"], uid).trash, path)
+
+    def held(key, source):
+        """Nothing is tidied away from a job while someone is copying files out of it."""
+        reading[key] = reading.get(key, 0) + 1
+        try:
+            yield from chunks(source)
+        finally:
+            reading[key] -= 1
+
     @public.get("/readable/{uid}/versions")
     def readable_versions(uid: str, path: str, request: Request):
         return guarded(readable(agent(request)["id"], uid).versions, path)
 
     @public.get("/readable/{uid}/{snap}/file")
     def readable_file(uid: str, snap: str, path: str, request: Request):
-        return StreamingResponse(chunks(guarded(readable(agent(request)["id"], uid).open_file, snap, path)), media_type="application/octet-stream")
+        return StreamingResponse(held((agent(request)["id"], uid), guarded(readable(agent(request)["id"], uid).open_file, snap, path)), media_type="application/octet-stream")
 
     @public.get("/readable/{uid}/{snap}/tar")
     def readable_tar(uid: str, snap: str, path: str, request: Request):
-        return StreamingResponse(chunks(guarded(readable(agent(request)["id"], uid).open_archive, snap, path)), media_type="application/octet-stream")
+        return StreamingResponse(held((agent(request)["id"], uid), guarded(readable(agent(request)["id"], uid).open_archive, snap, path)), media_type="application/octet-stream")
 
     @public.get("/usage")
     def own_usage(request: Request):

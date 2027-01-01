@@ -118,6 +118,17 @@ class Browser:
                                       self.outside if e.prefixed else str)
             return {**history.folder(found, path, new, search.strip()), "compared": compared}
 
+        @r.get(prefix + "/trash")
+        def trash(src: str, path: str = "/"):
+            """Deleted files, one folder at a time."""
+            self.inside(path)
+            e = engine_for(src)
+            if hasattr(e, "trash"):
+                found = guarded(e.trash, path)
+            else:
+                found = history.trash_folder(guarded(self.differ.deleted, e, src, guarded(snapshots_for, src), self.outside), path)
+            return [{**n, "view": n["type"] == "file" and view.kind(n["name"])} for n in found]
+
         @r.get(prefix + "/versions")
         def versions(src: str, path: str):
             e = engine_for(src)

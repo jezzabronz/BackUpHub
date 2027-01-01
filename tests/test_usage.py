@@ -8,7 +8,7 @@ class Usage(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.mkdtemp()
         self.db = DB(f"{self.t}/db", server.SCHEMA)
-        for c in ("quota", "quota_base", "encrypted_bytes"):
+        for c in ("quota", "quota_base", "encrypted_bytes", "keep"):
             self.db.q(f"ALTER TABLE clients ADD COLUMN {c} INTEGER")
         self.u = usage.Usage(self.db, self.t, lambda cid: [], lambda: None)
 

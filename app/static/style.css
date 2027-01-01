@@ -31,3 +31,8 @@ button[aria-pressed=true]{border-color:var(--accent);box-shadow:inset 0 -3px var
 .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr));gap:8px 24px}
 table{border-collapse:collapse;width:100%;font-size:.9rem}td,th{text-align:left;padding:4px 8px 4px 0;border-bottom:1px solid var(--line)}details{margin:4px 0}.scroll{max-height:240px;overflow:auto}
 @media(max-width:600px){header{flex-wrap:wrap;padding:12px 16px}}
+.explorer{display:grid;grid-template-columns:minmax(160px,260px) minmax(0,1fr);border:1px solid var(--line);border-radius:6px;overflow:hidden;margin:8px 0;height:440px}
+.explorer nav{overflow:auto;border-right:1px solid var(--line);background:var(--bg);padding:8px}.pane{display:flex;flex-direction:column;min-width:0;min-height:0}.pane .files{max-height:none;flex:1;border:0;border-radius:0}
+.tree,.tree ul{list-style:none;margin:0;padding:0}.tree ul{padding-left:14px}.tree li{margin:0}.branch{display:flex;align-items:center;white-space:nowrap}.branch button{padding:4px;min-height:0}.branch .twist{border:0;background:none;width:24px;flex:none}
+.branch .link{text-decoration:none;color:inherit;border-radius:4px;padding:4px 6px}.branch .link[aria-current]{background:var(--accent);color:var(--card);font-weight:600}.crumbs{padding:8px 12px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.crumbs button:not(.link){padding:4px 10px;margin-right:10px;min-height:0}
+@media(max-width:700px){.explorer{grid-template-columns:1fr;grid-template-rows:140px minmax(0,1fr);height:560px}.explorer nav{border-right:0;border-bottom:1px solid var(--line)}}

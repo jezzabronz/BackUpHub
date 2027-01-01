@@ -11,13 +11,13 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Browse and restore from either machine**, as normal files. If the client dies, the server's page has a full recovery guide.
 - **Remote clients**: back up from another network through Tailscale, built in, with no router ports to open.
 - **Quotas and graphs**: give each client its own share of the disk, and see how it fills up over time.
+- **Trash can** for each job: deleted files stay restorable for 6 months, or as long as you choose.
+- **Old backups thinned out** to daily, weekly and monthly ones, by the server only.
 - **Phone alerts** for failed or overdue backups, lost connections and low storage.
 
 Built on [restic](https://restic.net), its [REST server](https://github.com/restic/rest-server) and rsync.
 
-> **Early software.** Test a restore before you rely on it. Not built yet:
-> - Removing old backups automatically. Watch your free space.
-> - Database and VM snapshots. Copying a running database or VM may not give a usable backup, so back up a dump or snapshot instead.
+> **Early software.** Test a restore before you rely on it. It does not take database or VM snapshots yet: copying a running database or VM may not give a usable backup, so back up a dump or snapshot instead.
 >
 > Do not open its ports to the internet. To reach a server on another network, use [Tailscale](#remote-clients).
 
@@ -86,11 +86,32 @@ The client container runs as root with read-only access to the whole filesystem,
 3. Choose **Browse and restore** and download a file.
 4. On the **server's** page, choose **Browse and restore** and enter the recovery key. This proves you could recover without the client.
 
+### Get a deleted file back
+
+Choose **Browse and restore**, then **Trash can** at the bottom of the folder tree. It has every file that was in an earlier backup and has since been deleted, in its old folder. A file that was created and deleted between two backups was never saved.
+
+For readable backups it is also a normal folder, `Trash`, beside the dated folders on the server's disk. Its files take no extra space while a dated backup still has them.
+
 ### Find an older version of a file
 
 Choose **Browse and restore**, then **Recently changed files**. It shows the folders and files that were replaced or deleted in the last 24 hours, 7 days or 30 days. Open a file's **Versions** to download or restore any version that was backed up, even if the file is gone now. **Versions** is also there when you browse by date.
 
 You get one version per backup, so a file saved twice between two backups keeps only the second. If a file took the place of a folder with the same name, look for the old folder with **Browse by date**.
+
+### Old backups
+
+On the server's page, choose **Old backups** beside a client. By default the server keeps:
+
+- every backup from the last 2 days
+- then the last one of each day for 14 days, each week for 8 weeks and each month for 6 months
+- deleted files for 6 months, in the trash can
+
+Anything older than 6 months is deleted for good. Choose **Show what would be deleted** to check your numbers before saving.
+
+- This is on for new clients. Clients from before version 0.7 keep everything until you turn it on.
+- Ages count back from the newest backup of each job. A machine that has been off for a year still has its history, and the newest backup is never deleted.
+- A client cannot change these settings or delete anything.
+- The server cannot open encrypted backups, so it cannot thin them by itself. On the server's page, open them with the recovery key, choose **Delete encrypted backups**, then **Delete old ones**.
 
 ### Read a file without restoring it
 

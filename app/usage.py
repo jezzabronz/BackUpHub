@@ -4,7 +4,7 @@ import queue
 import threading
 import time
 
-from .readable import Readable
+from .readable import TRASH, Readable
 
 # How full a quota may be before its client is warned.
 QUOTA_WARN = 90
@@ -68,11 +68,27 @@ def added_size(new, old):
     return total + sum(n for ino, n in fresh.items() if ino not in shared)
 
 
+def trash_size(top):
+    """Bytes of deleted files that no backup holds any more. The others are already counted with their backup."""
+    names, total = {}, 0
+    for folder, _, files in os.walk(top):
+        for name in files:
+            try:
+                s = os.lstat(os.path.join(folder, name))
+            except OSError:
+                continue
+            n, size = names.get(s.st_ino, (s.st_nlink, 0))
+            names[s.st_ino] = (n - 1, s.st_blocks * 512)
+    for other_names, size in names.values():
+        total += size if other_names <= 0 else 0
+    return total
+
+
 class Usage:
     """Measuring reads every file's details, so it happens in the background, and only after something changed."""
 
-    def __init__(self, db, storage, readable_jobs, on_change):
-        self.db, self.storage, self.readable_jobs, self.on_change = db, storage, readable_jobs, on_change
+    def __init__(self, db, storage, readable_jobs, on_change, tidy=lambda cid: None):
+        self.db, self.storage, self.readable_jobs, self.on_change, self.tidy = db, storage, readable_jobs, on_change, tidy
         self.todo, self.waiting, self.lock = queue.Queue(), set(), threading.Lock()
         self.closing = threading.Event()
 
@@ -95,6 +111,10 @@ class Usage:
                 return
             with self.lock:
                 self.waiting.discard(cid)
+            try:
+                self.tidy(cid)
+            except Exception as e:
+                print(f"Could not tidy the old backups of {cid}: {e!r}", flush=True)
             try:
                 self.measure(cid)
             except Exception as e:
@@ -129,14 +149,18 @@ class Usage:
         for uid, _, folder in jobs:
             snapshots, before = Readable(folder).snapshots(), None
             known = {r["snapshot"] for r in self.db.q("SELECT snapshot FROM sizes WHERE client=? AND job=?", cid, uid)}
-            for s in known - set(snapshots):
+            gone = known - set(snapshots) - {TRASH}
+            for s in gone:
                 self.db.q("DELETE FROM sizes WHERE client=? AND job=? AND snapshot=?", cid, uid, s)
+            last = ""
             for s in snapshots:
                 path = os.path.join(folder, s)
-                if s not in known:
+                # Files first stored in a backup that is now gone belong to the one after it.
+                if s not in known or any(last < g < s for g in gone):
                     size = added_size(path, before) if before else tree_size(path)
                     self.db.q("INSERT OR REPLACE INTO sizes VALUES(?,?,?,?)", cid, uid, s, size)
-                before = path
+                before, last = path, s
+            self.db.q("INSERT OR REPLACE INTO sizes VALUES(?,?,?,?)", cid, uid, TRASH, trash_size(os.path.join(folder, TRASH)))
         for r in self.db.q("SELECT DISTINCT job FROM sizes WHERE client=?", cid):
             if r["job"] not in {uid for uid, _, _ in jobs}:
                 self.db.q("DELETE FROM sizes WHERE client=? AND job=?", cid, r["job"])

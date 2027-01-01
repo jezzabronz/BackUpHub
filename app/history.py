@@ -48,6 +48,20 @@ def distinct(snapshots, found):
     return out
 
 
+def trash_folder(gone, path):
+    """One folder of {path: (time, snapshot)}, in the same form as Readable.trash."""
+    top, folders, files = path.rstrip("/") + "/", {}, []
+    for p, (when, snapshot) in gone.items():
+        if p.startswith(top):
+            name, inside, _ = p[len(top):].partition("/")
+            n = {"name": name, "path": top + name, "deleted": when, "size": None, "mtime": None}
+            if not inside:
+                files.append({**n, "type": "file", "snapshot": snapshot})
+            elif name not in folders or folders[name]["deleted"] < when:
+                folders[name] = {**n, "type": "dir", "snapshot": None}
+    return sorted(folders.values(), key=lambda n: n["name"].lower()) + sorted(files, key=lambda n: (-n["deleted"], n["name"].lower()))
+
+
 class Differ:
     """Remembers comparisons, because two finished backups never change."""
 
@@ -66,6 +80,16 @@ class Differ:
             while len(self.known) > self.keep:
                 self.known.popitem(last=False)
         return result
+
+    def deleted(self, engine, src, snapshots, show_path):
+        """{path: (when it was found missing, last backup that has it)} for files that are still gone."""
+        todo, latest = pairs(snapshots, 0), {}
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            results = list(pool.map(lambda p: self._diff(engine, src, p[0]["id"], p[1]["id"]), todo))
+        for (old, new), result in zip(todo, results):  # newest first, so the first mention of a path is how things are now
+            for path, what in result:
+                latest.setdefault(show_path(path), (what, new["time"], old["id"]))
+        return {p: (when, snapshot) for p, (what, when, snapshot) in latest.items() if what == "deleted"}
 
     def changes(self, engine, src, snapshots, since, show_path):
         """({path: {what, time, times}}, backups compared). what and time are from the latest change."""

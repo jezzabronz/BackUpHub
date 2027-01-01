@@ -83,6 +83,12 @@ class RemoteReadable:
     def versions(self, path):
         return self._json("/versions", path=path)
 
+    def trash(self, path="/"):
+        try:
+            return self._json("/trash", path=path)
+        except ReadableError as e:
+            raise ReadableError("The server needs the newest BackUpHub version to show deleted files") from None if str(e) == "Not Found" else e
+
     def open_file(self, snapshot, path):
         return self._chunks(f"/{snapshot}/file", path=path)
 

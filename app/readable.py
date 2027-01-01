@@ -1,5 +1,6 @@
 """Readable storage, kept on the server: dated folders of normal files. Unchanged files are hard links."""
 import datetime
+import errno
 import os
 import re
 import select
@@ -11,6 +12,8 @@ import time
 
 STAMP = "%Y-%m-%d_%H%M%S"
 NAME = re.compile(r"\d{4}-\d\d-\d\d_\d{6}")
+# Deleted files are kept in Trash/DATE, where DATE is the first backup without them. In ids this is trash_DATE.
+TRASH, IN_TRASH = "Trash", "trash_"
 # rsync output: "ITEMIZED LENGTH PATH" for each item, and "  BYTES  PERCENT ..." while a file is being copied.
 ITEM = re.compile(r"(\S{2}).{9} (\d+) (.*)")
 COPIED = re.compile(r"\s+([\d,]+)\s+\d+%")
@@ -154,9 +157,10 @@ class Readable:
 
     def path(self, snapshot, path="/"):
         """Resolve a path inside a snapshot, refusing to pass through symlinks."""
-        if not NAME.fullmatch(snapshot):
+        date = snapshot.removeprefix(IN_TRASH)
+        if not NAME.fullmatch(date):
             raise ReadableError("Invalid snapshot name")
-        full = os.path.join(self.root, snapshot)
+        full = os.path.join(self.root, *([date] if date == snapshot else [TRASH, date]))
         parts = [p for p in path.split("/") if p]
         for i, part in enumerate(parts):
             if part in (".", ".."):
@@ -183,6 +187,10 @@ class Readable:
 
     def diff(self, old, new):
         """[[path, "replaced" | "new" | "deleted"]] for the files that differ between two snapshots."""
+        # A name that is not valid text would otherwise stop the whole answer from being sent.
+        return [[p.encode("utf-8", "replace").decode(), what] for p, what in self._diff(old, new)]
+
+    def _diff(self, old, new):
         out = []
 
         def entries(folder):
@@ -205,8 +213,93 @@ class Readable:
                 elif x or y:
                     out.append([here, "deleted" if x else "new"])
         walk(self.path(old), self.path(new), "")
-        # A name that is not valid text would otherwise stop the whole answer from being sent.
-        return [[p.encode("utf-8", "replace").decode(), what] for p, what in out]
+        return out
+
+    def _trash_dates(self):
+        top = os.path.join(self.root, TRASH)
+        return sorted((n for n in os.listdir(top) if NAME.fullmatch(n)), reverse=True) if os.path.isdir(top) else []
+
+    def collect_trash(self):
+        """Puts files that disappeared between one backup and the next in the trash can. These are more names for the
+        same files, so they only take space once the last backup that holds them is removed."""
+        top, done = os.path.join(self.root, TRASH), ""
+        mark = os.path.join(top, ".collected")
+        if os.path.exists(mark):
+            with open(mark) as f:
+                done = f.read().strip()
+        names = self.snapshots()
+        for old, new in zip(names, names[1:]):
+            if new <= done:
+                continue
+            os.makedirs(top, mode=0o755, exist_ok=True)
+            partial = os.path.join(top, ".partial")
+            shutil.rmtree(partial, ignore_errors=True)
+            gone = [p.lstrip("/") for p, what in self._diff(old, new) if what == "deleted"]
+            for path in gone:
+                self._keep(os.path.join(self.root, old), partial, path)
+            if gone:
+                shutil.rmtree(os.path.join(top, new), ignore_errors=True)
+                os.rename(partial, os.path.join(top, new))
+            with open(mark + ".new", "w") as f:
+                f.write(new)
+            os.replace(mark + ".new", mark)
+
+    @staticmethod
+    def _keep(source, target, path):
+        here = ""
+        for part in ["", *os.path.dirname(path).split("/")]:
+            here = os.path.join(here, part)
+            made = os.path.join(target, here)
+            if not os.path.isdir(made):
+                os.mkdir(made)
+                s = os.stat(os.path.join(source, here))
+                os.chown(made, s.st_uid, s.st_gid)
+                shutil.copystat(os.path.join(source, here), made)
+        a, b = os.path.join(source, path), os.path.join(target, path)
+        try:
+            os.link(a, b, follow_symlinks=False)
+        except OSError as e:
+            if e.errno != errno.EMLINK:  # one file can only have so many names
+                raise
+            shutil.copy2(a, b, follow_symlinks=False)
+
+    def trash(self, path="/"):
+        """One folder of the trash can, with everything that was ever deleted from it."""
+        folders, files = {}, []
+        for date in self._trash_dates():
+            try:
+                found = self.ls(IN_TRASH + date, path)
+            except ReadableError:
+                continue  # nothing was deleted from this folder then
+            when = datetime.datetime.strptime(date, STAMP).timestamp()
+            for n in found:
+                n = {**n, "deleted": when, "snapshot": IN_TRASH + date}
+                if n["type"] != "dir":
+                    files.append(n)
+                elif n["name"] in folders:
+                    folders[n["name"]]["snapshot"] = None  # deleted in parts, so there is no single copy to restore
+                else:
+                    folders[n["name"]] = n
+        return sorted(folders.values(), key=lambda n: n["name"].lower()) + sorted(files, key=lambda n: (-n["deleted"], n["name"].lower()))
+
+    def times(self):
+        return {n: datetime.datetime.strptime(n, STAMP) for n in self.snapshots()}
+
+    def old_trash(self, longest):
+        times = self.times()
+        return [d for d in self._trash_dates() if times and max(times.values()) - datetime.datetime.strptime(d, STAMP) > longest]
+
+    def remove(self, names):
+        """Deletes backups for good, or dates in the trash can with trash_ in front."""
+        for name in names:
+            full = self.path(name)
+            if name == (self.snapshots() or [None])[-1]:
+                raise ReadableError("The newest backup is never deleted")
+            # Renamed first, so that a half-deleted backup can never be mistaken for a whole one.
+            doomed = os.path.join(self.root, ".removing")
+            shutil.rmtree(doomed, ignore_errors=True)
+            os.rename(full, doomed)
+            shutil.rmtree(doomed)
 
     def versions(self, path):
         """{snapshot: {size, mtime}} for every snapshot that holds this file."""

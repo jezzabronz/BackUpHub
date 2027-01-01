@@ -165,10 +165,16 @@ async function openClient(c) {
 }
 async function deletePage(c) {
   const src = "/server/sources/" + c.id, jobs = new Map();
+  const old = await api("GET", src + "/old");
   for (const s of await api("GET", src + "/snapshots")) jobs.set(s.name, [...(jobs.get(s.name) || []), s]);
   clearInterval(timer);
   main.replaceChildren(card("Delete encrypted backups of " + c.name,
     para("This frees their space and cannot be undone. If you unencrypted them, first check that the readable copies are there and open one."),
+    old.length ? el("div", { className: "item" }, el("div", {}, el("strong", { textContent: "Only the old ones" }), soft(old.length + " backups that the Old backups settings no longer need")), button("Delete old ones", async () => {
+      if (prompt("This deletes " + old.length + " old encrypted backups for good. Type DELETE to go ahead.") !== "DELETE") return;
+      await api("POST", src + "/delete", { snapshots: old });
+      await deletePage(c);
+    })) : null,
     ...[...jobs].map(([name, list]) => el("div", { className: "item" },
       el("div", {}, el("strong", { textContent: name || "Unnamed" }), soft(list.length + (list.length === 1 ? " backup, " : " backups, ") + when(list[list.length - 1].time) + " to " + when(list[0].time))),
       button("Delete these", async () => {
@@ -207,13 +213,13 @@ async function serverPage() {
         try { await openClient(c); } catch (e) { if (e.status !== 423) throw e; unlockPage(c); }
       }), c.readable.map(b => button("Browse " + b.name, () => browse(b.name + " from " + c.name, "/server/sources/" + c.id + "." + b.id, serverPage, ["tar"]))), button("Replace this machine", async () => showCode(await api("POST", "/server/clients/" + c.id + "/replace"),
         "Paste this into the new machine, with the recovery key for " + c.name + ". The old machine is cut off when the code is used. It works once and expires in an hour.")),
-      button("Quota", () => quotaPage(c)), !c.revoked && button("Revoke", async () => { if (confirm("Cut off " + c.name + "? Its existing backups stay on the disk.")) { await api("DELETE", "/server/clients/" + c.id); fill(await api("GET", "/server")); } })));
+      button("Quota", () => quotaPage(c)), button("Old backups", () => keepPage(c)), !c.revoked && button("Revoke", async () => { if (confirm("Cut off " + c.name + "? Its existing backups stay on the disk.")) { await api("DELETE", "/server/clients/" + c.id); fill(await api("GET", "/server")); } })));
   }) : [soft("No clients yet. Create a pairing code to add one.")])); };
   fill(s);
   main.replaceChildren(
     card("Machine died? Start here", soft("Steps to get files back from this server, or move to a new machine."), el("div", { className: "row" }, button("Open the recovery guide", guidePage))),
     card("Clients", list),
-    card("Add a client", name.node, quota.node, el("div", { className: "row" }, button("Create pairing code", async () => showCode(await api("POST", "/server/invites", { name: name.input.value.trim(), quota: quota.value() }),
+    card("Add a client", name.node, quota.node, soft("Old backups of a new client are deleted automatically, and deleted files after 6 months. Change this with Old backups, beside its name."), el("div", { className: "row" }, button("Create pairing code", async () => showCode(await api("POST", "/server/invites", { name: name.input.value.trim(), quota: quota.value() }),
       "Paste this into the client. It works once and expires in an hour."), "primary")), out),
     card("Storage", meter(s.disk_total - s.disk_free, s.disk_total), sharing, graphs,
       s.address && el("div", { className: s.store_running ? "ok" : "failed", textContent: s.store_running ? "Ready for backups" : "Storage service is not running" }),
@@ -242,6 +248,34 @@ const POLICY = `"tagOwners": {
 "grants": [
   {"src": ["tag:backuphub-client"], "dst": ["tag:backuphub-server"], "ip": ["tcp:8443", "tcp:8200"]}
 ],`;
+async function keepPage(c) {
+  const k = await api("GET", "/server/clients/" + c.id + "/keep"), on = el("input", { type: "checkbox", checked: k.enabled }), out = el("div");
+  clearInterval(timer);
+  const number = (label, name, min) => field(label, { type: "number", min, step: 1, value: k[name], required: true });
+  const f = { recent: number("Keep every backup for this many days", "recent", 1), daily: number("Then one a day, for this many days", "daily", 0), weekly: number("Then one a week, for this many weeks", "weekly", 0),
+    monthly: number("Then one a month, for this many months", "monthly", 0), months: number("Delete everything older than this many months, and empty the trash can of files deleted longer ago", "months", 1) };
+  const value = () => {
+    const v = { enabled: on.checked };
+    for (const [name, x] of Object.entries(f)) { if (!x.input.checkValidity()) throw new Error("Every number must be a whole number, and not too small"); v[name] = +x.input.value; }
+    return v;
+  };
+  const preview = async () => {
+    const jobs = await api("POST", "/server/clients/" + c.id + "/keep/preview", value()), day = s => s.replace("_", " ").replace(/(\d\d)(\d\d)(\d\d)$/, "$1:$2:$3");
+    out.replaceChildren(el("h3", { textContent: "What these numbers would delete now" }), ...(jobs.length ? jobs.map(j => el("div", {}, el("strong", { textContent: j.name }), soft(j.backups.length + " of " + j.total + " backups" + (j.trash ? ", and files deleted on " + j.trash + " dates" : "")),
+      j.backups.length ? el("details", {}, el("summary", { textContent: "Show them" }), el("div", { className: "scroll" }, j.backups.map(b => el("div", { textContent: day(b) })))) : null)) : [soft("There are no readable backups.")]));
+    return jobs.reduce((n, j) => n + j.backups.length + j.trash, 0);
+  };
+  const turn = el("label", { className: "check" }, on, "Delete old backups automatically");
+  main.replaceChildren(card("Old backups of " + c.name, soft("Deleted files stay in the trash can of each job, even after the last backup that held them has gone. Ages count back from the newest backup, so a machine that is switched off loses nothing."),
+    turn, ...Object.values(f).map(x => x.node).flat(), c.encrypted && soft("The server cannot open encrypted backups, so it cannot do this to them by itself. Choose Browse and restore, enter the recovery key, then Delete encrypted backups."), out,
+    el("div", { className: "row" }, button("Show what would be deleted", preview), button("Save", async () => {
+      const v = value(), n = await preview();
+      if (v.enabled && n && !confirm("Save, and delete these old backups now? This cannot be undone.")) return;
+      await api("PUT", "/server/clients/" + c.id + "/keep", v);
+      await serverPage();
+    }, "primary"), button("Back", serverPage))));
+  scrollTo(0, 0);
+}
 async function tailnetCard(role, reload) {
   const t = await api("GET", "/tailnet"), key = field("Auth key", { type: "password", autocomplete: "off", placeholder: "tskey-auth-..." }), tag = "tag:backuphub-" + role;
   const intro = soft(role === "server" ? "Lets clients on other networks back up to this server through Tailscale. You do not need to open any ports on a router." : "Lets this machine reach its backup server from another network. Only needed if they are not on the same network.");
@@ -283,26 +317,72 @@ function scheduleEditor(s, clock) {
 }
 const OFF = { freq: "off", every: 6, time: "02:00", days: [] };
 
-function hostPicker(chosen) {
-  const list = el("div", { className: "files" }), here = soft("/"), picked = el("div");
-  const showPicked = () => picked.replaceChildren(...[...chosen].map(p => el("div", { className: "item" }, el("div", { textContent: p }), button("Remove", () => { chosen.delete(p); showPicked(); }))));
-  async function open(path) {
-    const items = await api("GET", "/client/files?path=" + encodeURIComponent(path));
-    here.textContent = path;
-    const up = path !== "/" && el("div", { className: "item" }, button("Up one level", () => open(path.replace(/\/[^/]+$/, "") || "/"), "link"));
-    list.replaceChildren(...[up, ...items.map(n => el("div", { className: "item" },
-      n.dir ? button(n.name + "/", () => open(n.path), "link") : el("div", { textContent: n.name }),
-      button("Add", () => { chosen.add(n.path); showPicked(); })))].filter(Boolean));
+// Folders on the left, the open folder on the right. Each root has its own load(path) and its own row(item, open).
+function explorer(roots) {
+  const tree = el("ul", { className: "tree" }), list = el("div", { className: "files" }), crumbs = el("div", { className: "crumbs" }), nodes = new Map();
+  let asked = 0, now = [null, "/"];
+  const key = (root, path) => roots.indexOf(root) + path, up = path => path.replace(/\/[^/]+$/, "") || "/";
+  function node(root, path, name) {
+    const kids = el("ul", { hidden: true }), twist = el("button", { type: "button", className: "twist", textContent: "\u25b8" }), label = button(name, () => open(root, path), "link");
+    const n = { kids, label, loaded: false, show(folders) {
+      n.loaded = true;
+      const known = new Set(folders.map(f => f.path));
+      for (const k of [...kids.children]) if (!known.has(k.dataset.path)) { nodes.delete(key(root, k.dataset.path)); k.remove(); }
+      folders.forEach((f, i) => { const old = nodes.get(key(root, f.path)), li = old ? old.li : node(root, f.path, f.name).li; if (kids.children[i] !== li) kids.insertBefore(li, kids.children[i] || null); });
+      twist.style.visibility = folders.length ? "" : "hidden";
+    }, expand(on) { kids.hidden = !on; twist.textContent = on ? "\u25be" : "\u25b8"; twist.setAttribute("aria-expanded", on); } };
+    twist.setAttribute("aria-label", "Folders in " + name); n.expand(false);
+    twist.onclick = async () => {
+      try { if (kids.hidden && !n.loaded) n.show((await root.load(path)).filter(x => x.dir)); n.expand(kids.hidden); } catch (e) { say(e.message); }
+    };
+    n.li = el("li", {}, el("div", { className: "branch" }, twist, label), kids);
+    n.li.dataset.path = path;
+    nodes.set(key(root, path), n);
+    return n;
   }
+  async function open(root, path) {
+    const mine = ++asked, wait = setTimeout(() => list.replaceChildren(soft("Loading...")), 400);
+    let items;
+    try { items = await root.load(path); } finally { clearTimeout(wait); }
+    if (mine !== asked) return;
+    now = [root, path];
+    const here = nodes.get(key(root, path));
+    if (here) { here.show(items.filter(x => x.dir)); here.expand(true); }
+    for (let p = up(path); path !== "/" ; p = up(p)) { nodes.get(key(root, p))?.expand(true); if (p === "/") break; }
+    nodes.forEach(n => n.label.toggleAttribute("aria-current", n === here));
+    const parts = path.split("/").filter(Boolean);
+    crumbs.replaceChildren(...[path !== "/" && button("Up one level", () => open(root, up(path))), button(root.name, () => open(root, "/"), "link"),
+      parts.map((p, i) => [" / ", button(p, () => open(root, "/" + parts.slice(0, i + 1).join("/")), "link")])].flat(3).filter(Boolean));
+    const rows = items.map(n => el("div", { className: "item" }, ...root.row(n, () => open(root, n.path))));
+    list.replaceChildren(...(root.note ? [soft(root.note)] : []), ...(rows.length ? rows : [soft(root.empty || "This folder is empty.")]));
+    list.scrollTop = 0;
+  }
+  tree.append(...roots.map(r => node(r, "/", r.name).li));
+  return { node: el("div", { className: "explorer" }, el("nav", { ariaLabel: "Folders" }, tree), el("div", { className: "pane" }, crumbs, list)),
+    open: (i = 0, path = "/") => open(roots[i], path),
+    // The same place in another backup, or the top if it is not there.
+    async reload() {
+      roots.forEach((r, i) => { const n = nodes.get(i + "/"); n.loaded = false; if (r !== now[0]) n.expand(false); });
+      const [root, path] = now[0] ? now : [roots[0], "/"];
+      try { await open(root, path); } catch { await open(root, "/"); }
+    } };
+}
+const nameOf = (n, open) => el("div", {}, n.dir ? button(n.name + "/", open, "link") : el("div", { textContent: n.name }), (n.size || n.mtime) && !n.dir ? soft([size(n.size), n.mtime && "modified " + when(typeof n.mtime === "string" ? Date.parse(n.mtime) / 1000 : n.mtime)].filter(Boolean).join(", ")) : null);
+
+function hostPicker(chosen) {
+  const picked = el("div");
+  const showPicked = () => picked.replaceChildren(...[...chosen].map(p => el("div", { className: "item" }, el("div", { textContent: p }), button("Remove", () => { chosen.delete(p); showPicked(); }))));
+  const files = explorer([{ name: "This machine", load: path => api("GET", "/client/files?path=" + encodeURIComponent(path)),
+    row: (n, open) => [nameOf(n, open), button("Add", () => { chosen.add(n.path); showPicked(); })] }]);
   showPicked();
-  open("/").catch(e => say(e.message));
-  return [here, list, picked];
+  files.open().catch(e => say(e.message));
+  return [files.node, soft("Chosen:"), picked];
 }
 
 async function browse(title, src, back, archives, extra) {
   const snaps = await api("GET", src + "/snapshots"), targets = await api("GET", "/targets");
   clearInterval(timer);
-  const list = el("div", { className: "files" }), here = soft("/"), result = el("div", { role: "status" }), ask = el("div");
+  const result = el("div", { role: "status" }), ask = el("div");
   const pick = field("Backup from", {}, "select");
   pick.input.append(...snaps.map(s => el("option", { value: s.id, textContent: when(s.time) + (s.name ? ", " + s.name : "") + (s.paths.length ? " (" + s.paths.join(", ") + ")" : "") + (s.status === "warning" ? ", some files skipped" : "") })));
   const base = () => src + "/" + pick.input.value;
@@ -333,15 +413,18 @@ async function browse(title, src, back, archives, extra) {
     result.className = r.status;
     result.textContent = r.status === "running" ? "Restoring " + r.path + " to " + r.to + ". This can take a while." : r.status === "ok" ? "Finished. " + r.path + " was restored to " + r.to : "Restore of " + r.path + " failed: " + r.message;
   }
-  async function open(path) {
-    const items = await api("GET", base() + "/files?path=" + encodeURIComponent(path));
-    here.textContent = path;
-    const up = path !== "/" && el("div", { className: "item" }, button("Up one level", () => open(path.replace(/\/[^/]+$/, "") || "/"), "link"));
-    list.replaceChildren(...[up, ...items.map(n => el("div", { className: "item" },
-      el("div", {}, n.type === "dir" ? button(n.name + "/", () => open(n.path), "link") : el("div", { textContent: n.name }), n.type === "file" && soft(size(n.size))),
-      el("div", { className: "row" }, n.type === "file" && [n.view && show(base(), n.path), link(n, "Download"), button("Versions", () => versions(n.path))], n.type === "dir" && archives.map(a => link(n, a.toUpperCase(), a)), button("Restore", () => askRestore(n.path)))))].filter(Boolean));
-  }
-  pick.input.onchange = () => { ask.replaceChildren(); open("/").catch(e => say(e.message)); };
+  const at = async url => (await api("GET", url)).map(n => ({ ...n, dir: n.type === "dir" }));
+  const files = explorer([
+    { name: "Backup", load: path => at(base() + "/files?path=" + encodeURIComponent(path)), row: (n, open) => [nameOf(n, open),
+      el("div", { className: "row" }, n.type === "file" && [n.view && show(base(), n.path), link(n, "Download"), button("Versions", () => versions(n.path))], n.dir && archives.map(a => link(n, a.toUpperCase(), a)), button("Restore", () => askRestore(n.path)))] },
+    { name: "Trash can", empty: "No deleted files here.", note: "Files that were in an earlier backup and have since been deleted, from every date.",
+      load: path => at(src + "/trash?path=" + encodeURIComponent(path)), row(n, open) {
+        const from = src + "/" + n.snapshot, get = more => "/api" + from + "/download?path=" + encodeURIComponent(n.path) + more, name = nameOf(n, open);
+        name.append(soft((n.dir ? "Last deletion found " : "Deletion found ") + when(n.deleted)));
+        return [name, el("div", { className: "row" }, n.type === "file" && [n.view && show(from, n.path), el("a", { href: get(""), textContent: "Download" })], n.dir && n.snapshot && archives.includes("tar") && el("a", { href: get("&archive=tar"), textContent: "TAR" }),
+          n.snapshot && button("Restore", () => askRestore(n.path, from)))];
+      } }]);
+  pick.input.onchange = () => { ask.replaceChildren(); files.reload().catch(e => say(e.message)); };
   // Recently changed files, folder by folder.
   const days = field("Changed in the last", {}, "select"), search = field("Find by name", { type: "search", placeholder: "report.txt" });
   const fresh = el("input", { type: "checkbox" }), changedHere = soft("/"), changed = el("div", { className: "files" }), note = soft("");
@@ -367,7 +450,7 @@ async function browse(title, src, back, archives, extra) {
   }
   const again = () => openChanges(folder).catch(e => say(e.message));
   days.input.onchange = fresh.onchange = search.input.onchange = again;
-  const byDate = el("div", {}, ...pick.node, here, list, el("div", { className: "row" }, button("Restore everything", () => askRestore("/"))));
+  const byDate = el("div", {}, ...pick.node, files.node, el("div", { className: "row" }, button("Restore everything", () => askRestore("/"))));
   const byChange = el("div", { hidden: true }, ...days.node, ...search.node, el("label", { className: "check" }, fresh, "Also show new files"), note, changedHere, changed);
   const tabs = [["Browse by date", byDate], ["Recently changed files", byChange]].map(([text, view]) => button(text, async () => {
     byDate.hidden = view !== byDate; byChange.hidden = view !== byChange;
@@ -378,7 +461,7 @@ async function browse(title, src, back, archives, extra) {
   tabs.forEach((t, i) => t.setAttribute("aria-pressed", !i));
   main.replaceChildren(card("Restore from " + title, el("div", { className: "row" }, button("Back", back), extra),
     ...(snaps.length ? [el("div", { className: "row" }, tabs), byDate, byChange, ask, result].flat() : [soft("There are no backups here yet.")])));
-  if (snaps.length) { await open("/"); await poll(); timer = setInterval(() => poll().catch(e => say(e.message)), 2000); }
+  if (snaps.length) { await files.open(); await poll(); timer = setInterval(() => poll().catch(e => say(e.message)), 2000); }
 }
 
 function jobForm(j, clock) {

@@ -211,6 +211,14 @@ class E2E(unittest.TestCase):
         self.assertEqual(([(f["path"], f["count"]) for f in top["folders"]], top["compared"]), ([("/docs", 1)], 2))
         self.assertEqual([(f["path"], f["what"], f["times"]) for f in self.ok(self.c.get(f"{base}/changes", params={"path": "/docs"}))["files"]],
                          [("/docs/v.txt", "deleted", 2)])
+        # It is in the trash can, and its last version can be fetched and restored.
+        bin_ = self.until(lambda: self.ok(self.c.get(f"{base}/trash", params={"path": "/docs"})), bool)
+        self.assertEqual([(n["name"], n["type"], n["view"]) for n in bin_], [("v.txt", "file", "text")])
+        self.assertEqual([(n["name"], n["type"]) for n in self.ok(self.c.get(f"{base}/trash"))], [("docs", "dir")])
+        self.assertEqual(self.c.get(f"{base}/{bin_[0]['snapshot']}/download", params={"path": "/docs/v.txt"}).text, "second!")
+        self.ok(self.c.post(f"{base}/{bin_[0]['snapshot']}/restore", json={"path": "/docs/v.txt", "target": "usb", "folder": "binned"}))
+        self.until(lambda: self.ok(self.c.get("/restores"))[0], lambda r: r["status"] == "ok")
+        self.assertEqual(self.c.get(f"{base}/trash", params={"path": "/../.."}).status_code, 400)
         # A deleted file still offers both versions, each with its own contents.
         found = self.ok(self.c.get(f"{base}/versions", params={"path": "/docs/v.txt"}))
         self.assertEqual([self.c.get(f"{base}/{v['snapshot']}/download", params={"path": "/docs/v.txt"}).text for v in found], ["second!", "first"])
@@ -237,7 +245,8 @@ class E2E(unittest.TestCase):
         # Three dated folders, with the unchanged file stored once, and nothing left over.
         client = self.ok(self.s.get("/server"))["clients"][0]
         top = f"{self.t}/storage/readable/home-{client['id']}/mine-{client['readable'][0]['id']}"
-        names = sorted(os.listdir(top))
+        dated = lambda: sorted(n for n in os.listdir(top) if n != "Trash")
+        names = dated()
         self.assertEqual((len(names), names[-1]), (3, r["snapshot"]))
         self.assertEqual([open(f"{top}/{n}/docs/v.txt").read() for n in names], ["one", "second", "second"])
         self.assertEqual(open(f"{top}/{names[0]}/docs/big", "rb").read(), big)
@@ -247,7 +256,7 @@ class E2E(unittest.TestCase):
         # It happens once only.
         time.sleep(1.1)
         self.assertEqual(self.run_job(jid)["status"], "ok")
-        self.assertEqual(len(os.listdir(top)), 4)
+        self.assertEqual(len(dated()), 4)
         # Deleting the encrypted copies needs the server's page and the key, and leaves other jobs alone.
         src = f"/server/sources/{client['id']}"
         old = [n["id"] for n in self.ok(self.c.get("/client/sources/remote/snapshots")) if n["name"] == "mine"]
@@ -257,7 +266,7 @@ class E2E(unittest.TestCase):
         self.ok(self.s.post(f"{src}/delete", json={"snapshots": old}))
         self.assertEqual([n["id"] for n in self.ok(self.c.get("/client/sources/remote/snapshots"))], [kept])
         self.assertEqual(self.run_job(other)["status"], "ok")
-        self.assertEqual(len(os.listdir(top)), 4)
+        self.assertEqual(len(dated()), 4)
 
     def test_failed_unencrypt_does_not_stop_the_backup(self):
         self.pair()
@@ -471,6 +480,38 @@ class E2E(unittest.TestCase):
         self.assertEqual(len(self.ok(self.c.get("/client/usage"))[0]), 2)
         self.assertEqual(httpx.get("https://127.0.0.1:9443/api/agent/usage", verify=False).status_code, 401)
         self.assertEqual(httpx.get("https://127.0.0.1:9443/api/state", verify=False).json()["version"], None)
+
+    def test_old_backups(self):
+        self.pair()
+        jid = self.ok(self.c.post("/client/jobs", json={"name": "r", "kind": "readable", "paths": ["/docs"]}))["id"]
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        client = self.ok(self.s.get("/server"))["clients"][0]
+        top = f"{self.t}/storage/readable/home-{client['id']}/r-{client['readable'][0]['id']}"
+        keep = f"/server/clients/{client['id']}/keep"
+        now = self.ok(self.s.get(keep))
+        self.assertEqual((now["enabled"], now["months"]), (True, 6))  # a new client
+        self.ok(self.s.put(keep, json={**now, "enabled": False}))
+        # Pretend there is a history: one backup a day for 300 days.
+        first = os.listdir(top)[0]
+        for d in range(1, 301):
+            subprocess.run(["cp", "-al", f"{top}/{first}", top + "/" + time.strftime("%Y-%m-%d_%H%M%S", time.localtime(time.time() - d * 86400))], check=True)
+        dated = lambda: [n for n in os.listdir(top) if n[0] == "2"]
+        time.sleep(1.1)
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        time.sleep(2)
+        self.assertEqual(len(dated()), 302)  # off means off
+        would = self.ok(self.s.post(f"{keep}/preview", json=now))[0]
+        self.assertEqual((would["total"], len(dated())), (302, 302))
+        self.assertEqual(self.s.put(keep, json={**now, "recent": 0}).status_code, 422)
+        self.ok(self.s.put(keep, json=now))
+        self.until(dated, lambda names: len(names) == 302 - len(would["backups"]))
+        self.assertFalse(set(would["backups"]) & set(dated()))
+        self.assertIn(self.ok(self.c.get("/client"))["runs"][0]["snapshot"], dated())
+        time.sleep(1.1)
+        self.assertEqual(self.run_job(jid)["status"], "ok")
+        # A client has no way to ask for any of this.
+        self.assertEqual(self.c.put(keep, json=now).status_code, 404)
+        self.assertEqual(httpx.put(f"https://127.0.0.1:9443/api{keep}", verify=False, json=now).status_code, 401)
 
     def test_server_notices_missing_client(self):
         self.pair()
