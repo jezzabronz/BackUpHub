@@ -487,8 +487,10 @@ class E2E(unittest.TestCase):
         self.assertEqual(len(self.ok(self.c.get(f"/client/sources/{jobs[1]}/snapshots"))), 1)
         # Lifting it lets them run again straight away.
         self.ok(self.s.put(f"/server/clients/{cid}/quota", json={"quota": None}))
+        time.sleep(1.1)  # dated folders are named to the second
         for j in jobs:
-            self.assertEqual(self.run_job(j)["status"], "ok")
+            r = self.run_job(j)
+            self.assertEqual(r["status"], "ok", r)
         self.assertEqual(len(self.ok(self.c.get("/client/usage"))[0]), 2)
         self.assertGreater(sum(p["bytes"] for p in self.ok(self.c.get("/client/parts"))), 0)
         for private in ("usage", "parts"):
