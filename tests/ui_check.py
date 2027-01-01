@@ -4,7 +4,7 @@ import httpx
 from playwright.sync_api import expect, sync_playwright
 
 t, PW, SHOTS = tempfile.mkdtemp(), "correct horse battery", "/shots"
-for d in ("host/docs", "targets/mnt", "storage"):
+for d in ("host/docs", "targets/mnt", "storage", "storage2"):
     os.makedirs(f"{t}/{d}")
 EVIL = "<img src=x onerror=alert(1)>.txt"
 with open(f"{t}/host/docs/{EVIL}", "w") as f:
@@ -279,6 +279,27 @@ try:
         walk(s, "from-readable")
         s.set_viewport_size({"width": 390, "height": 800})
         assert s.evaluate("document.documentElement.scrollWidth") <= 390, "server page scrolls sideways on a phone"
+        # A server and a client on one machine, with a page each and a link between them.
+        start("both", 9470, HUB_SECOND_PORT="9471", HUB_STORE_PORT="8201", HUB_STORAGE=f"{t}/storage2", HUB_HOST_ROOT=f"{t}/host", HUB_TARGETS=f"{t}/targets")
+        for _ in range(100):
+            if os.path.exists(f"{t}/both/client/setup-code"):
+                break
+            time.sleep(0.1)
+        time.sleep(1)
+        two, mine = page(9470, "both"), page(9471, "both/client")
+        expect(two.get_by_role("link", name="Go to the client page")).to_have_attribute("href", "https://127.0.0.1:9471/")
+        expect(mine.get_by_role("link", name="Go to the server page")).to_have_attribute("href", "https://127.0.0.1:9470/")
+        s.set_viewport_size({"width": 1100, "height": 900})
+        s.goto("https://127.0.0.1:9443/")
+        s.get_by_label("Name for the new client").fill("Partner")
+        s.get_by_role("button", name="Create pairing code").click()
+        mine.get_by_label("Pairing code").fill(s.locator("section", has=s.get_by_role("heading", name="Add a client")).locator("code").inner_text())
+        mine.get_by_role("button", name="Pair", exact=True).click()
+        expect(mine.get_by_role("heading", name="Recovery key")).to_be_visible(timeout=20000)
+        mine.screenshot(path=f"{SHOTS}/both.png", full_page=True)
+        mine.get_by_role("button", name="Save copy job").click()
+        expect(mine.get_by_text("Newest backup of every job on this server")).to_be_visible()
+        expect(mine.get_by_role("button", name="Save copy job")).to_have_count(0)
         b.close()
         assert not problems, problems
     print("UI CHECK PASSED")

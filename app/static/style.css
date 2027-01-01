@@ -3,7 +3,7 @@
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}
 header{display:flex;gap:12px;align-items:center;padding:12px 24px;border-bottom:1px solid var(--line);background:#000;color:#fff}
 header button{background:#000;border-color:#555}
-#role{color:#b5b0aa}.brand{margin:0;line-height:0}.brand img{height:34px;width:auto}#about{margin-left:auto;color:#b5b0aa;font-size:.9rem;white-space:nowrap}#about a{color:#f90}main{max-width:960px;margin:24px auto;padding:0 16px;display:grid;gap:20px}
+#role{color:#b5b0aa}#other{color:#f90;font-size:.9rem}.brand{margin:0;line-height:0}.brand img{height:34px;width:auto}#about{margin-left:auto;color:#b5b0aa;font-size:.9rem;white-space:nowrap}#about a{color:#f90}main{max-width:960px;margin:24px auto;padding:0 16px;display:grid;gap:20px}
 section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:20px;min-width:0}h2{font-size:1.15rem;margin:0 0 12px}
 label{display:block;margin:12px 0 4px;font-weight:600}input,textarea,select{width:100%;font:inherit;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:inherit}
 button{font:inherit;padding:7px 14px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:inherit;cursor:pointer}

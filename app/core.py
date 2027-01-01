@@ -16,6 +16,9 @@ from pydantic import BaseModel, Field
 from . import __version__
 
 SESSION_SECONDS = 12 * 3600
+# When a server and a client share a machine. Browsers share cookies between ports, so each needs its own name.
+OTHER_PORT = int(os.environ.get("HUB_OTHER_PORT") or 0)
+COOKIE = f"sid_{os.environ.get('HUB_ROLE')}" if OTHER_PORT else "sid"
 
 
 def guarded_name(text):
@@ -68,7 +71,7 @@ def auth_router(db, data, role):
         code = secrets.token_hex(8)
         with os.fdopen(os.open(code_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
             f.write(code)
-        print(f"First-time setup code: {code}", flush=True)
+        print(f"First-time setup code{f' for the {role} page' if OTHER_PORT else ''}: {code}", flush=True)
 
     def guard(check):
         with lock:
@@ -86,10 +89,10 @@ def auth_router(db, data, role):
         sid = secrets.token_urlsafe(32)
         db.q("DELETE FROM sessions WHERE expires<?", time.time())
         db.q("INSERT INTO sessions VALUES(?,?)", digest(sid), time.time() + SESSION_SECONDS)
-        response.set_cookie("sid", sid, max_age=SESSION_SECONDS, httponly=True, secure=True, samesite="strict")
+        response.set_cookie(COOKIE, sid, max_age=SESSION_SECONDS, httponly=True, secure=True, samesite="strict")
 
     def signed_in(request: Request):
-        sid = request.cookies.get("sid", "")
+        sid = request.cookies.get(COOKIE, "")
         return bool(db.q("SELECT 1 FROM sessions WHERE id=? AND expires>?", digest(sid), time.time()))
 
     def require(request: Request):
@@ -100,7 +103,7 @@ def auth_router(db, data, role):
     def get_state(request: Request):
         known = signed_in(request)
         # Strangers are not told the version, because it would show them which flaws to try.
-        return {"role": role, "setup_needed": not db.get("password"), "signed_in": known, "version": __version__ if known else None}
+        return {"role": role, "setup_needed": not db.get("password"), "signed_in": known, "version": __version__ if known else None, "other_port": OTHER_PORT or None}
 
     @r.post("/setup")
     def setup(body: Setup, response: Response):
@@ -132,8 +135,8 @@ def auth_router(db, data, role):
 
     @r.post("/logout", dependencies=[Depends(require)])
     def logout(request: Request, response: Response):
-        db.q("DELETE FROM sessions WHERE id=?", digest(request.cookies["sid"]))
-        response.delete_cookie("sid")
+        db.q("DELETE FROM sessions WHERE id=?", digest(request.cookies[COOKIE]))
+        response.delete_cookie(COOKIE)
         return {"ok": True}
 
     return r, require
