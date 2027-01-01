@@ -420,6 +420,58 @@ class E2E(unittest.TestCase):
         self.procs["server"].kill()
         self.until(client, lambda d: any("Cannot reach" in p for p in d["problems"]))
 
+    def test_quota(self):
+        MIB = 1 << 20
+        self.ok(self.s.put("/server/address", json={"address": "127.0.0.1"}))
+        self.assertEqual(self.s.post("/server/invites", json={"name": "home", "quota": -5}).status_code, 422)
+        code = self.ok(self.s.post("/server/invites", json={"name": "home", "quota": 20 * MIB}))["code"]
+        self.ok(self.c.post("/client/pair", json={"code": code}))
+        client, server = self.monitor(self.c), self.monitor(self.s)
+        cid = self.ok(self.s.get("/server"))["clients"][0]["id"]
+        # The client is told its quota, and nothing about the disk behind it.
+        d = self.until(client, lambda d: d["storage"])
+        self.assertEqual((d["storage"]["total"], d["storage"]["quota"], d["healthy"]), (20 * MIB, True, True))
+
+        def add(name, mib):
+            with open(f"{self.t}/host/docs/{name}", "wb") as f:
+                f.write(os.urandom(mib * MIB))
+        add("a", 5)
+        jobs = [self.ok(self.c.post("/client/jobs", json={"name": k, "kind": k, "paths": ["/docs"]}))["id"] for k in ("readable", "encrypted")]
+        for j in jobs:
+            self.assertEqual(self.run_job(j)["status"], "ok")
+        used = lambda: self.ok(self.s.get("/server"))["clients"][0]["used"]
+        # An empty encrypted store already has about 1 MiB of folders.
+        self.until(used, lambda n: 10 * MIB < n < 12 * MIB)
+        # An unchanged readable backup takes next to nothing.
+        time.sleep(1.1)
+        self.assertEqual(self.run_job(jobs[0])["status"], "ok")
+        time.sleep(2)
+        self.assertLess(used(), 12 * MIB)
+        # Too big for what is left: refused before anything is copied, and the older backups stay.
+        add("b", 15)
+        r = self.run_job(jobs[0])
+        self.assertEqual((r["status"], "quota is full" in r["message"]), ("failed", True), r)
+        self.assertEqual(len(self.ok(self.c.get(f"/client/sources/{jobs[0]}/snapshots"))), 2)
+        os.remove(f"{self.t}/host/docs/b")
+        add("c", 8)
+        time.sleep(1.1)
+        self.assertEqual(self.run_job(jobs[0])["status"], "ok")
+        self.until(client, lambda d: any("quota is 9" in p for p in d["problems"]))
+        self.until(server, lambda d: any("home's quota is 9" in p for p in d["problems"]))
+        # Past the quota, encrypted backups stop too, but everything can still be restored.
+        self.ok(self.s.put(f"/server/clients/{cid}/quota", json={"quota": 10 * MIB}))
+        r = self.run_job(jobs[1])
+        self.assertEqual((r["status"], "quota is full" in r["message"]), ("failed", True), r)
+        self.until(client, lambda d: any("New backups have stopped" in p for p in d["problems"]))
+        self.assertEqual(len(self.ok(self.c.get(f"/client/sources/{jobs[1]}/snapshots"))), 1)
+        # Lifting it lets them run again straight away.
+        self.ok(self.s.put(f"/server/clients/{cid}/quota", json={"quota": None}))
+        for j in jobs:
+            self.assertEqual(self.run_job(j)["status"], "ok")
+        self.assertEqual(len(self.ok(self.c.get("/client/usage"))[0]), 2)
+        self.assertEqual(httpx.get("https://127.0.0.1:9443/api/agent/usage", verify=False).status_code, 401)
+        self.assertEqual(httpx.get("https://127.0.0.1:9443/api/state", verify=False).json()["version"], None)
+
     def test_server_notices_missing_client(self):
         self.pair()
         server = self.monitor(self.s)

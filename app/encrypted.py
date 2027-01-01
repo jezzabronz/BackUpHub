@@ -1,4 +1,5 @@
 """Encrypted storage: a thin wrapper around restic."""
+import contextlib
 import datetime
 import json
 import os
@@ -8,6 +9,16 @@ import subprocess
 
 class ResticError(Exception):
     pass
+
+
+@contextlib.contextmanager
+def _killed_on_error(p):
+    """on_progress may raise an exception to stop the work."""
+    try:
+        yield
+    except BaseException:
+        p.terminate()  # lets restic remove its lock
+        raise
 
 
 class Restic:
@@ -54,7 +65,7 @@ class Restic:
         p = subprocess.Popen([*args, "--", *paths], env=self.env, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         summary, messages, counted = None, [], False
-        with p:
+        with p, _killed_on_error(p):
             for line in p.stdout:
                 try:
                     m = json.loads(line)

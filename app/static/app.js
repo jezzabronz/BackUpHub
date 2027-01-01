@@ -32,6 +32,63 @@ const soft = t => el("div", { className: "soft", textContent: t });
 const when = t => t ? new Date(t * 1000).toLocaleString() : "Never";
 function size(n) { let i = 0; n = n || 0; while (n >= 1024 && i < 5) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + " " + ["B", "KiB", "MiB", "GiB", "TiB", "PiB"][i]; }
 
+const GIB = 2 ** 30;
+function quotaField(value) {
+  const f = field("Quota in GiB (leave blank for no limit)", { type: "number", min: 0.01, step: "any", placeholder: "500", value: value ? +(value / GIB).toFixed(2) : "" });
+  return { node: f.node, value() {
+    if (!f.input.validity.valid || (f.input.value && +f.input.value < 0.01)) throw new Error("The quota must be a number of GiB, or blank");
+    return f.input.value ? Math.round(+f.input.value * GIB) : null;
+  } };
+}
+function meter(used, total) {
+  const percent = 100 * used / total, bar = el("progress", { max: 100, value: Math.min(100, percent) });
+  bar.setAttribute("aria-label", "Space used");
+  return el("div", { className: "meter" + (percent >= 100 ? " full" : "") }, bar,
+    el("div", { className: percent >= 100 ? "failed" : percent >= 90 ? "warning" : "soft", textContent: size(used) + " of " + size(total) + " used (" + percent.toFixed(percent < 10 ? 1 : 0) + "%)" + (percent >= 100 ? ". Full: new backups have stopped" : percent >= 90 ? ". Nearly full" : "") }));
+}
+function svg(tag, attrs, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+// One line: space used over time, with the limit as a dashed line.
+function usageChart(title, points, limit, limitName) {
+  if (points.length < 2) return el("div", { className: "chart" }, el("h3", { textContent: title }), soft("The graph starts once there are a few hours of history."));
+  const W = 480, H = 200, L = 62, R = 12, T = 18, B = 24, t0 = points[0][0], t1 = points[points.length - 1][0];
+  const most = Math.max(...points.map(p => p[1]), limit || 0, 1), unit = 1024 ** Math.min(5, Math.floor(Math.log(most) / Math.log(1024)));
+  const rough = most / unit / 4, power = 10 ** Math.floor(Math.log10(rough)), step = [1, 2, 5, 10].map(n => n * power).find(n => n >= rough) * unit, top = Math.ceil(most / step) * step;
+  const x = t => L + (W - L - R) * (t - t0) / (t1 - t0), y = v => H - B - (H - T - B) * v / top;
+  const pic = svg("svg", { viewBox: `0 0 ${W} ${H}`, tabindex: 0, role: "img", "aria-label": title + ": " + size(points[points.length - 1][1]) + " used now" + (limit ? " of " + size(limit) : "") + ". Use the arrow keys to read earlier values." });
+  for (let v = 0; v <= top * 1.001; v += step) pic.append(svg("line", { class: "grid", x1: L, x2: W - R, y1: y(v), y2: y(v) }), svg("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end" }, v ? size(v).replace(".0 ", " ") : "0"));
+  const short = t => new Date(t * 1000).toLocaleString([], t1 - t0 < 2 * 86400 ? { weekday: "short", hour: "numeric" } : { day: "numeric", month: "short" });
+  pic.append(svg("text", { x: L, y: H - 6 }, short(t0)), svg("text", { x: W - R, y: H - 6, "text-anchor": "end" }, short(t1)));
+  const path = points.map((p, i) => (i ? "L" : "M") + x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join("");
+  pic.append(svg("path", { class: "area", d: path + `L${x(t1)} ${y(0)}L${L} ${y(0)}Z` }), svg("path", { class: "line", d: path }));
+  if (limit) pic.append(svg("line", { class: "limit", x1: L, x2: W - R, y1: y(limit), y2: y(limit) }), svg("text", { x: W - R, y: y(limit) - 5, "text-anchor": "end" }, limitName + " " + size(limit)));
+  const cross = svg("line", { class: "cross", y1: T, y2: H - B }), dot = svg("circle", { class: "dot", r: 5 }), reading = el("div", { className: "soft reading" });
+  pic.append(cross, dot);
+  let at = points.length - 1;
+  const show = i => {
+    at = Math.max(0, Math.min(points.length - 1, i));
+    const [t, v] = points[at];
+    cross.setAttribute("x1", x(t)); cross.setAttribute("x2", x(t)); dot.setAttribute("cx", x(t)); dot.setAttribute("cy", y(v));
+    reading.textContent = when(t) + ": " + size(v);
+  };
+  show(at);
+  pic.onpointermove = pic.onpointerdown = e => {
+    const box = pic.getBoundingClientRect(), t = t0 + (t1 - t0) * ((e.clientX - box.left) * W / box.width - L) / (W - L - R);
+    let best = 0;
+    points.forEach((p, i) => { if (Math.abs(p[0] - t) < Math.abs(points[best][0] - t)) best = i; });
+    show(best);
+  };
+  pic.onpointerleave = () => show(points.length - 1);
+  pic.onkeydown = e => { const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (d) { e.preventDefault(); show(at + d); } };
+  const daily = new Map(points.map(p => [new Date(p[0] * 1000).toLocaleDateString(), p[1]]));
+  return el("div", { className: "chart" }, el("h3", { textContent: title }), pic, reading, el("details", {}, el("summary", { textContent: "Show as a table" }), el("div", { className: "scroll" },
+    el("table", {}, el("tr", {}, el("th", { textContent: "Day" }), el("th", { textContent: "Used at the end of it" })), [...daily].reverse().map(([d, v]) => el("tr", {}, el("td", { textContent: d }), el("td", { textContent: size(v) })))))));
+}
+
 function signIn(state) {
   const code = field("Setup code (shown in the container log)", { autocomplete: "off" });
   const pw = field(state.setup_needed ? "Choose a password (12 characters or more)" : "Password", { type: "password", autocomplete: state.setup_needed ? "new-password" : "current-password" });
@@ -127,37 +184,50 @@ async function serverPage() {
   const s = await api("GET", "/server"), out = el("div");
   const addr = field("Address clients use to reach this server", { value: s.address || "", placeholder: "192.168.1.20" });
   const name = field("Name for the new client", { placeholder: "HomeServer" });
-  const list = el("div");
+  const list = el("div"), graphs = el("div", { className: "charts" }), quota = quotaField(), sharing = soft("");
+  const quotaPage = c => {
+    clearInterval(timer);
+    const q = quotaField(c.quota);
+    main.replaceChildren(card("Quota for " + c.name, c.used !== null && para("It uses " + size(c.used) + " now."),
+      para("The client is warned at 90%. When the quota is full, its new backups stop and it is told why. Nothing is deleted."), ...q.node,
+      el("div", { className: "row" }, button("Save quota", async () => { await api("PUT", "/server/clients/" + c.id + "/quota", { quota: q.value() }); await serverPage(); }, "primary"), button("Back", serverPage))));
+  };
+  const draw = (d, u) => graphs.replaceChildren(usageChart("Whole backup disk", u.disk, d.disk_total, "Disk size"),
+    ...d.clients.filter(c => c.used !== null).map(c => usageChart(c.name, u.clients[c.id] || [], c.quota, "Quota")));
   const showCode = (r, text) => { out.replaceChildren(soft(text), code(r.code)); out.scrollIntoView({ block: "center" }); };
-  const fill = d => list.replaceChildren(...(d.clients.length ? d.clients.map(c => {
+  const fill = d => { const given = d.clients.filter(c => !c.revoked).reduce((n, c) => n + (c.quota || 0), 0);
+    sharing.textContent = given ? "Quotas add up to " + size(given) + (given > d.disk_total ? ", which is more than this disk holds." : ".") : "";
+    list.replaceChildren(...(d.clients.length ? d.clients.map(c => {
     const st = c.last_status && JSON.parse(c.last_status);
     return el("div", { className: "item" },
       el("div", {}, el("strong", { textContent: c.name }), soft(c.revoked ? "No longer connected. Its backups are still here." : "Last heard from: " + when(c.last_seen)),
+        c.used === null ? soft("Measuring the space it uses") : c.quota ? meter(c.used, c.quota) : soft(size(c.used) + " used, no quota"),
         (st || []).map(j => el("div", { className: j.failing ? "failed" : j.overdue ? "warning" : j.status, textContent: j.name + ": " + j.status + (j.overdue ? ", overdue" : "") + (j.message ? ". " + j.message : "") }))),
       el("div", { className: "row" }, c.encrypted && button("Browse and restore", async () => {
         try { await openClient(c); } catch (e) { if (e.status !== 423) throw e; unlockPage(c); }
       }), c.readable.map(b => button("Browse " + b.name, () => browse(b.name + " from " + c.name, "/server/sources/" + c.id + "." + b.id, serverPage, ["tar"]))), button("Replace this machine", async () => showCode(await api("POST", "/server/clients/" + c.id + "/replace"),
         "Paste this into the new machine, with the recovery key for " + c.name + ". The old machine is cut off when the code is used. It works once and expires in an hour.")),
-      !c.revoked && button("Revoke", async () => { if (confirm("Cut off " + c.name + "? Its existing backups stay on the disk.")) { await api("DELETE", "/server/clients/" + c.id); fill(await api("GET", "/server")); } })));
-  }) : [soft("No clients yet. Create a pairing code to add one.")]));
+      button("Quota", () => quotaPage(c)), !c.revoked && button("Revoke", async () => { if (confirm("Cut off " + c.name + "? Its existing backups stay on the disk.")) { await api("DELETE", "/server/clients/" + c.id); fill(await api("GET", "/server")); } })));
+  }) : [soft("No clients yet. Create a pairing code to add one.")])); };
   fill(s);
   main.replaceChildren(
     card("Machine died? Start here", soft("Steps to get files back from this server, or move to a new machine."), el("div", { className: "row" }, button("Open the recovery guide", guidePage))),
     card("Clients", list),
-    card("Add a client", name.node, el("div", { className: "row" }, button("Create pairing code", async () => showCode(await api("POST", "/server/invites", { name: name.input.value.trim() }),
+    card("Add a client", name.node, quota.node, el("div", { className: "row" }, button("Create pairing code", async () => showCode(await api("POST", "/server/invites", { name: name.input.value.trim(), quota: quota.value() }),
       "Paste this into the client. It works once and expires in an hour."), "primary")), out),
-    card("Storage", el("div", { textContent: size(s.disk_free) + " free of " + size(s.disk_total) }),
+    card("Storage", meter(s.disk_total - s.disk_free, s.disk_total), sharing, graphs,
       s.address && el("div", { className: s.store_running ? "ok" : "failed", textContent: s.store_running ? "Ready for backups" : "Storage service is not running" }),
       addr.node, el("div", { className: "row" }, button("Save address", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); await serverPage(); }))),
-    await monitorCard());
+    await monitorCard(true));
+  draw(s, await api("GET", "/server/usage"));
   timer = setInterval(async () => { try { fill(await api("GET", "/server")); } catch (e) { say(e.message); } }, 10000);
 }
 
-async function monitorCard() {
+async function monitorCard(disk) {
   const s = await api("GET", "/monitor/settings"), out = el("div"), warn = field("Warn when storage is this full (%)", { type: "number", min: 10, max: 99, value: s.storage_warn });
   return card("Monitoring and phone alerts", soft("Home Assistant can watch this machine and alert your phone about failed or overdue backups, lost connections and low storage. The code can only read status, not your files."),
-    s.last_read && soft("Last read by a monitor: " + when(s.last_read)), warn.node,
-    el("div", { className: "row" }, button("Save", async () => { await api("PUT", "/monitor/settings", { storage_warn: +warn.input.value }); }),
+    s.last_read && soft("Last read by a monitor: " + when(s.last_read)), disk && warn.node,
+    el("div", { className: "row" }, disk && button("Save", async () => { await api("PUT", "/monitor/settings", { storage_warn: +warn.input.value }); }),
       button("Create connection code", async () => {
         if (s.connected && !confirm("The current code will stop working. Make a new one?")) return;
         const r = await api("POST", "/monitor/code"); s.connected = true;
@@ -348,7 +418,7 @@ async function clientPage() {
   clearInterval(timer);
   const s = await api("GET", "/client"), keyOut = el("div"), jobs = el("div"), runs = el("div");
   const showKey = k => keyOut.replaceChildren(soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: k }));
-  const names = {}, trouble = el("div"), live = liveCard();
+  const names = {}, trouble = el("div"), space = el("div"), graph = el("div"), live = liveCard();
   let running = null;
   const watch = async () => {
     const r = (await api("GET", "/client/progress")).running, changed = running !== (r && r.id);
@@ -358,6 +428,8 @@ async function clientPage() {
   };
   const fill = d => {
     trouble.replaceChildren(...d.problems.map(p => el("div", { className: "failed", textContent: p })));
+    const q = d.storage && d.storage.quota;
+    space.replaceChildren(...[q ? meter(d.storage.used, d.storage.total) : d.used !== null && soft(size(d.used) + " used on the server"), q && d.storage.free < d.storage.total - d.storage.used && el("div", { className: "warning", textContent: "The server's disk itself has only " + size(d.storage.free) + " free" })].filter(Boolean));
     d.jobs.forEach(j => names[j.id] = j.name);
     const last = {}; d.runs.forEach(r => last[r.job] ??= r);
     jobs.replaceChildren(...(d.jobs.length ? d.jobs.map(j => {
@@ -375,8 +447,10 @@ async function clientPage() {
   const pairing = s.server
     ? card("Server", el("div", { className: "ok", textContent: "Paired with " + s.server.host }), el("div", { className: "row" }, button("Browse all backups", allBackups), button("Show recovery key", async () => showKey((await api("GET", "/client/recovery-key")).recovery_key))), keyOut)
     : card("Pair with a server", pairCode.node, recovery.node, el("div", { className: "row" }, button("Pair", async () => { const r = await api("POST", "/client/pair", { code: pairCode.input.value, recovery_key: recovery.input.value }); await clientPage(); main.prepend(card("Recovery key", soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: r.recovery_key }))); }, "primary")));
-  main.replaceChildren(live.node, card("Backup jobs", trouble, jobs), pairing,
+  main.replaceChildren(live.node, card("Backup jobs", trouble, jobs), ...(s.server ? [card("Your storage", space, graph)] : []), pairing,
     card("Add a job", ...form.node, el("div", { className: "row" }, button("Save job", async () => { await api("POST", "/client/jobs", form.value()); await clientPage(); }, "primary"))), card("History", runs), await monitorCard());
+  // Fetched after the page is up, because the server may be slow or away.
+  if (s.server) api("GET", "/client/usage").then(u => graph.replaceChildren(usageChart("Space used", u, s.storage && s.storage.quota ? s.storage.total : 0, "Quota"))).catch(() => {});
   let tick = 0, waiting = false;
   timer = setInterval(async () => {
     if (waiting) return;  // a slow answer must not pile up more questions
@@ -389,6 +463,7 @@ async function start() {
   clearInterval(timer);
   const state = await api("GET", "/state"), out = document.getElementById("logout");
   document.getElementById("role").textContent = state.role === "server" ? "Server" : "Client";
+  document.getElementById("version").textContent = state.version ? "v" + state.version : "";
   out.hidden = !state.signed_in;
   out.onclick = async () => { await api("POST", "/logout").catch(() => {}); start(); };
   if (!state.signed_in) signIn(state); else if (state.role === "server") await serverPage(); else await clientPage();

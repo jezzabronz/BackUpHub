@@ -170,10 +170,16 @@ def build(data, require, port, web_cert_path):
             reply = contact["reply"]
             if reply:
                 out["storage"] = reply["storage"]
-                out["problems"] += monitor.low_disk("Backup server storage", reply["storage"])
+                out["problems"] += (monitor.quota_problems(reply["storage"]) if reply["storage"].get("quota")
+                                    else monitor.low_disk("Backup server storage", reply["storage"]))
                 if connected and not reply["store_running"]:
                     out["problems"].append("The storage service on the backup server is not running")
         return out
+
+    def check_quota():
+        """The server refuses readable backups itself. Encrypted ones go straight to its storage service, so stop here."""
+        if ((contact["reply"] or {}).get("storage") or {}).get("full"):
+            raise ResticError("The backup quota is full. Ask whoever runs the backup server for a bigger quota.")
 
     def unencrypt(j, run):
         """Has the server convert this job's older encrypted backups. A problem must not hold up the new backup, so it is
@@ -198,6 +204,8 @@ def build(data, require, port, web_cert_path):
         snapshot, message = None, ""
 
         def on_progress(p):
+            if j["kind"] == "encrypted":
+                check_quota()
             total, done = p["bytes_total"], p["bytes_done"]
             # Between files there is nothing current, so keep showing the last one.
             current = [outside(f) for f in p["current"]] or progress.get(run, {}).get("current", [])
@@ -212,6 +220,8 @@ def build(data, require, port, web_cert_path):
                 raise ResticError("Not found: " + ", ".join(missing))
             skip = places.seen_under(browser.root, os.path.join(data, "cache"))
             if j["kind"] == "encrypted":
+                check_in()  # the quota may have changed a moment ago
+                check_quota()
                 summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"], skip=skip)
                 snapshot = summary["snapshot_id"]
             else:
@@ -247,12 +257,24 @@ def build(data, require, port, web_cert_path):
 
     @ui.get("/client")
     def overview():
-        s = db.get("server")
-        return {"server": s and {"host": s["host"], "id": s["id"]}, "problems": status()["problems"],
+        s, now = db.get("server"), status()
+        return {"server": s and {"host": s["host"], "id": s["id"]}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
                          for r in db.q("SELECT * FROM runs ORDER BY id DESC LIMIT 50")]}
+
+    @ui.get("/client/usage")
+    def usage_history():
+        """This machine's own use of the server over time. Empty if the server is away or too old to say."""
+        if not db.get("server"):
+            return []
+        try:
+            with on_server() as c:
+                r = c.get("/api/agent/usage", timeout=10)
+            return r.json() if r.status_code == 200 else []
+        except (OSError, ValueError, httpx.HTTPError):
+            return []
 
     @ui.get("/client/progress")
     def live():

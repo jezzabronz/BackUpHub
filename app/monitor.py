@@ -51,6 +51,17 @@ def low_disk(name, d):
     return [f"{name} is {d['used_percent']}% full"] if d["low"] else []
 
 
+def gib(n):
+    return f"{n / (1 << 30):.1f} GiB"
+
+
+def quota_problems(d, name="Your backup quota"):
+    if not d or not d["low"]:
+        return []
+    amount = f"{gib(d['used'])} of {gib(d['total'])}"
+    return [f"{name} is full ({amount}). New backups have stopped"] if d["full"] else [f"{name} is {d['used_percent']}% full ({amount})"]
+
+
 def routers(db, require, role, port, web_cert, status):
     """status() returns the role's own details, including a list called problems."""
     ui, public = APIRouter(prefix="/api", dependencies=[Depends(require)]), APIRouter(prefix="/api")

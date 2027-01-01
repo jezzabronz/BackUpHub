@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import certs, convert, monitor, tunnel
+from . import certs, convert, monitor, tunnel, usage
 from .browser import Browser, chunks, guarded
 from .core import DB, digest
 from .encrypted import Restic
@@ -24,14 +24,18 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS invites(secret TEXT PRIMARY KEY, name TEXT, expires REAL, client TEXT);
 CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, name TEXT, pw_sha1 TEXT, token TEXT,
   created REAL, last_seen REAL, last_status TEXT, revoked INTEGER DEFAULT 0);
-"""
+""" + usage.SCHEMA
 
 
 class Address(BaseModel):
     address: str = Field(pattern=r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
 
-class Invite(BaseModel):
+class Quota(BaseModel):
+    quota: int | None = Field(default=None, ge=1 << 20, le=1 << 60)  # bytes, or None for no limit
+
+
+class Invite(Quota):
     name: str = Field(min_length=1, max_length=60)
 
 
@@ -76,7 +80,7 @@ class Store:
     def __init__(self, db, data, storage, port):
         self.db, self.data, self.storage, self.port = db, data, storage, port
         self.cert, self.key, self.users = (os.path.join(data, n) for n in ("store.crt", "store.key", "htpasswd"))
-        self.proc, self.lock, self.closing = None, threading.RLock(), threading.Event()
+        self.proc, self.lock, self.closing, self.blocked = None, threading.RLock(), threading.Event(), set()
 
     def restart(self):
         with self.lock:
@@ -86,7 +90,8 @@ class Store:
             # Written fresh each time, and restarted, so a revoked client is cut off at once.
             with os.fdopen(os.open(self.users, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
                 for c in self.db.q("SELECT id, pw_sha1 FROM clients WHERE revoked=0"):
-                    f.write(f"{c['id']}:{{SHA}}{c['pw_sha1']}\n")
+                    if c["id"] not in self.blocked:
+                        f.write(f"{c['id']}:{{SHA}}{c['pw_sha1']}\n")
             self.proc = subprocess.Popen([
                 "rest-server", "--path", self.storage, "--listen", f":{self.port}", "--append-only",
                 "--private-repos", "--htpasswd-file", self.users,
@@ -119,6 +124,10 @@ def build(data, require, port, web_cert):
     storage = os.environ.get("HUB_STORAGE", "/storage")
     store_port = int(os.environ.get("HUB_STORE_PORT", "8200"))
     db = DB(os.path.join(data, "server.db"), SCHEMA)
+    for table, column, kind in (("invites", "quota", "INTEGER"), ("clients", "quota", "INTEGER"), ("clients", "quota_base", "INTEGER"),
+                                ("clients", "encrypted_bytes", "INTEGER")):
+        if column not in {c["name"] for c in db.q(f"PRAGMA table_info({table})")}:
+            db.q(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
     store = Store(db, data, storage, store_port)
     store.restart()
     threading.Thread(target=store.watch, daemon=True).start()
@@ -138,6 +147,15 @@ def build(data, require, port, web_cert):
     def readable_jobs(cid):
         """[(job id, name, folder)] of this client's readable backups, including those of deleted jobs."""
         return [j for _, _, folder in folders(readable_root, re.escape(cid)) for j in folders(folder, "[0-9a-f]{8}")]
+
+    def enforce():
+        over = space.cut_off()
+        if over != store.blocked:
+            store.blocked = over
+            store.restart()
+
+    space = usage.Usage(db, storage, readable_jobs, enforce)
+    space.start()
 
     def readable(cid, uid):
         for i, _, folder in readable_jobs(cid):
@@ -202,17 +220,31 @@ def build(data, require, port, web_cert):
         client_row(cid)
         repo = engine_for(cid)
         guarded(repo.delete, body.snapshots)
+        space.request(cid)
         return {"ok": True}
 
     @ui.get("/server")
     def overview():
         adopt_unknown()
+        for c in db.q("SELECT id FROM clients WHERE encrypted_bytes IS NULL"):
+            space.request(c["id"])
         fs = os.statvfs(storage)
         return {"address": db.get("address"), "store_running": store.running(),
                 "disk_total": fs.f_blocks * fs.f_frsize, "disk_free": fs.f_bavail * fs.f_frsize,
-                "clients": [{**c, "encrypted": os.path.isfile(os.path.join(storage, c["id"], "config")),
+                "clients": [{**c, "used": space.used(c["id"]), "encrypted": os.path.isfile(os.path.join(storage, c["id"], "config")),
                              "readable": [{"id": i, "name": n} for i, n, _ in readable_jobs(c["id"])]}
-                            for c in db.q("SELECT id,name,created,last_seen,last_status,revoked FROM clients ORDER BY name")]}
+                            for c in db.q("SELECT id,name,created,last_seen,last_status,revoked,quota FROM clients ORDER BY name")]}
+
+    @ui.get("/server/usage")
+    def usage_history():
+        return {"disk": space.history(""), "clients": {c["id"]: space.history(c["id"]) for c in db.q("SELECT id FROM clients")}}
+
+    @ui.put("/server/clients/{cid}/quota")
+    def set_quota(cid: str, body: Quota):
+        client_row(cid)
+        db.q("UPDATE clients SET quota=?, quota_base=? WHERE id=?", body.quota, space.used(cid) or 0, cid)
+        enforce()
+        return {"ok": True}
 
     @ui.put("/server/address")
     def set_address(body: Address):
@@ -224,19 +256,19 @@ def build(data, require, port, web_cert):
             store.restart()
         return {"ok": True}
 
-    def make_code(name, cid=None):
+    def make_code(name, cid=None, quota=None):
         if not db.get("address"):
             raise HTTPException(409, "Set this server's address first")
         secret = secrets.token_urlsafe(24)
         db.q("DELETE FROM invites WHERE expires<?", time.time())
-        db.q("INSERT INTO invites VALUES(?,?,?,?)", digest(secret), name, time.time() + 3600, cid)
+        db.q("INSERT INTO invites(secret,name,expires,client,quota) VALUES(?,?,?,?,?)", digest(secret), name, time.time() + 3600, cid, quota)
         code = json.dumps({"h": db.get("address"), "p": port, "f": monitor.fingerprint(web_cert), "s": secret,
                            "r": bool(cid)})
         return {"code": base64.urlsafe_b64encode(code.encode()).decode(), "expires_in": 3600}
 
     @ui.post("/server/invites")
     def invite(body: Invite):
-        return make_code(body.name)
+        return make_code(body.name, quota=body.quota)
 
     @ui.post("/server/clients/{cid}/replace")
     def replace(cid: str):
@@ -253,14 +285,15 @@ def build(data, require, port, web_cert):
 
     @public.post("/pair")
     def pair(body: Pair):
-        rows = db.q("DELETE FROM invites WHERE secret=? AND expires>? RETURNING name, client", digest(body.secret), time.time())
+        rows = db.q("DELETE FROM invites WHERE secret=? AND expires>? RETURNING name, client, quota", digest(body.secret), time.time())
         if not rows:
             raise HTTPException(403, "This code is wrong, expired or already used")
         cid, pw, token = rows[0]["client"] or "c" + secrets.token_hex(6), secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         sha = base64.b64encode(hashlib.sha1(pw.encode()).digest()).decode()
-        db.q("INSERT INTO clients(id,name,pw_sha1,token,created) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+        # A machine that takes over from another keeps the quota it had.
+        db.q("INSERT INTO clients(id,name,pw_sha1,token,created,quota,encrypted_bytes) VALUES(?,?,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET "
              "pw_sha1=excluded.pw_sha1, token=excluded.token, revoked=0",
-             cid, rows[0]["name"], sha, digest(token), time.time())
+             cid, rows[0]["name"], sha, digest(token), time.time(), rows[0]["quota"])
         store.restart()
         with open(store.cert) as f:
             return {"id": cid, "password": pw, "token": token, "store_port": store_port, "store_cert": f.read()}
@@ -276,7 +309,11 @@ def build(data, require, port, web_cert):
 
     def job_store(client, uid, name):
         known = [f for i, _, f in readable_jobs(client["id"]) if i == uid]
-        return Readable(known[0] if known else new_folder(client, uid, name))
+        return Readable(known[0] if known else new_folder(client, uid, name), lambda: space.left(client["id"]))
+
+    def converted(client, uid):
+        converting.discard((client["id"], uid))
+        space.request(client["id"])
 
     @public.post("/readable/{uid}/convert")
     def convert_job(uid: str, body: Convert, request: Request):
@@ -291,7 +328,7 @@ def build(data, require, port, web_cert):
             raise HTTPException(409, "The server is still busy with the last attempt. Try again shortly")
         converting.add(mine)
         return StreamingResponse(convert.stream(repo, set(body.snapshots), job_store(client, uid, body.name), browser.root,
-                                                lambda: converting.discard(mine)), media_type="application/x-ndjson")
+                                                lambda: converted(client, uid)), media_type="application/x-ndjson")
 
     @public.websocket("/readable/{uid}")
     async def receive(ws: WebSocket, uid: str, name: str):
@@ -307,7 +344,10 @@ def build(data, require, port, web_cert):
             await ws.send_text(json.dumps({"type": "failed", "message": "The server is still tidying up the last attempt. Try again shortly"}))
         else:
             async with lock:
-                await tunnel.receive(ws, job_store(client, uid, name))
+                try:
+                    await tunnel.receive(ws, job_store(client, uid, name))
+                finally:
+                    space.request(client["id"])
         try:
             await ws.close()
         except RuntimeError:
@@ -341,6 +381,12 @@ def build(data, require, port, web_cert):
     def readable_tar(uid: str, snap: str, path: str, request: Request):
         return StreamingResponse(chunks(guarded(readable(agent(request)["id"], uid).open_archive, snap, path)), media_type="application/octet-stream")
 
+    @public.get("/usage")
+    def own_usage(request: Request):
+        return space.history(agent(request)["id"])
+
+    measured = {}
+
     @public.post("/report")
     def report(body: Report, request: Request):
         token = request.headers.get("authorization", "").removeprefix("Bearer ")
@@ -348,7 +394,14 @@ def build(data, require, port, web_cert):
                     time.time(), json.dumps(body.model_dump()["jobs"]), digest(token))
         if not rows:
             raise HTTPException(401, "Unknown client")
-        return {"storage": monitor.disk(storage, db.get("storage_warn")), "store_running": store.running()}
+        cid = rows[0]["id"]
+        # Encrypted data arrives without passing through here, so measure it while a job runs and once it ends.
+        runs = [(j.id, j.last_run) for j in body.jobs if j.kind == "encrypted"]
+        if measured.get(cid) != runs or any(j.kind == "encrypted" and j.status == "running" for j in body.jobs):
+            measured[cid] = runs
+            space.request(cid)
+        return {"storage": space.storage_for(cid) or monitor.disk(storage, db.get("storage_warn")), "used": space.used(cid),
+                "store_running": store.running()}
 
     started = time.time()
 
@@ -366,7 +419,9 @@ def build(data, require, port, web_cert):
             if not connected:
                 problems.append(f"{c['name']} has stopped checking in")
             problems += monitor.job_problems(jobs, c["name"])
-            clients.append({"id": c["id"], "name": c["name"], "connected": connected, "last_seen": c["last_seen"], "jobs": jobs})
+            quota = space.storage_for(c["id"])
+            problems += monitor.quota_problems(quota, f"{c['name']}'s quota")
+            clients.append({"id": c["id"], "storage": quota, "name": c["name"], "connected": connected, "last_seen": c["last_seen"], "jobs": jobs})
         return {"problems": problems, "storage": d, "clients": clients}
 
-    return [ui, public, *monitor.routers(db, require, "server", port, web_cert, status)], store.close
+    return [ui, public, *monitor.routers(db, require, "server", port, web_cert, status)], lambda: (space.close(), store.close())

@@ -78,8 +78,15 @@ class Readable:
     archives = ("tar",)
     prefixed = False  # paths are the machine's own, without /host in front
 
-    def __init__(self, root):
-        self.root = root
+    def __init__(self, root, left=lambda: None):
+        """left() is how many more bytes the quota allows, or None without one."""
+        self.root, self.left = root, left
+
+    def check_quota(self, need):
+        left = self.left()
+        if left is not None and (need > left or not left):
+            raise ReadableError(f"The backup quota is full. This backup needs {_gib(need)} and {_gib(left)} of the quota is left. "
+                                "Ask whoever runs the backup server for a bigger quota.")
 
     def snapshots(self):
         if not os.path.isdir(self.root):
@@ -104,6 +111,7 @@ class Readable:
         if old:
             args.append("--link-dest=" + os.path.abspath(os.path.join(self.root, old[-1])))
         files, size, new = self._count(args, source)
+        self.check_quota(new)
         free, keep = _room(self.root)
         if new > free - keep:
             raise ReadableError(f"Not enough space on the server's backup disk. This backup needs {_gib(new)} and {_gib(free)} is free. "

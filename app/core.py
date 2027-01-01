@@ -12,6 +12,8 @@ from argon2.exceptions import VerifyMismatchError
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from . import __version__
+
 SESSION_SECONDS = 12 * 3600
 
 
@@ -90,7 +92,9 @@ def auth_router(db, data, role):
 
     @r.get("/state")
     def get_state(request: Request):
-        return {"role": role, "setup_needed": not db.get("password"), "signed_in": signed_in(request)}
+        known = signed_in(request)
+        # Strangers are not told the version, because it would show them which flaws to try.
+        return {"role": role, "setup_needed": not db.get("password"), "signed_in": known, "version": __version__ if known else None}
 
     @r.post("/setup")
     def setup(body: Setup, response: Response):

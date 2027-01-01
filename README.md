@@ -9,6 +9,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Schedules**, set per job in the browser.
 - **Live progress**: a progress bar and the file being backed up right now.
 - **Browse and restore from either machine**, as normal files. If the client dies, the server's page has a full recovery guide.
+- **Quotas and graphs**: give each client its own share of the disk, and see how it fills up over time.
 - **Phone alerts** for failed or overdue backups, lost connections and low storage.
 
 Built on [restic](https://restic.net), its [REST server](https://github.com/restic/rest-server) and rsync.
@@ -59,7 +60,7 @@ docker compose logs
 1. Open `https://SERVER_ADDRESS:8443`. Your browser warns about the certificate because the server made its own. Continue past it.
 2. Enter the **setup code** from the log and choose a password.
 3. Under **Storage**, save the address clients will use, such as `192.168.1.20`. It cannot be changed while clients are paired, so give the server a fixed address first.
-4. Under **Add a client**, enter a name and choose **Create pairing code**. It works once, for an hour.
+4. Under **Add a client**, enter a name, and a [quota](#quotas) if you want one, and choose **Create pairing code**. It works once, for an hour.
 
 ## 2. Install the client
 
@@ -107,6 +108,16 @@ Both are encrypted on the way to the server. Encrypted is better for big files t
 **To unencrypt a job later**, choose **Edit** and set **Storage** to **Readable, on the server**. New backups are then readable. Leave **Also unencrypt the backups already made** ticked to turn the older ones into dated folders too. This happens on the server at the start of the next backup, needs room for a full copy, and sends the recovery key to the server for that one use. The encrypted copies stay until you delete them: on the server's page, open the client with its recovery key and choose **Delete encrypted backups**. A client can never delete them.
 
 Then add your bigger folders. The first backup copies everything, and later ones send only changes. A backup missed because the machine was off runs when it is back on.
+
+### Quotas
+
+A quota limits how much of the server's disk one client may use. Set it when you add the client, or later with **Quota** beside its name on the server's page. Leave it blank for no limit.
+
+- The client sees its own quota and a graph of its use, and nothing about the server's disk or other clients. Home Assistant shows the quota as that client's backup storage.
+- At **90%** the client warns you, on its page and through its own phone alerts.
+- At **100%** new backups stop and are reported as failed. Nothing is deleted, and everything can still be restored.
+
+An encrypted backup that reaches the quota part-way stops there. What it had already sent still takes up space.
 
 ## 4. Home Assistant and phone alerts
 
@@ -158,7 +169,8 @@ You need the [Home Assistant app](https://companion.home-assistant.io) on your p
 | Backup overdue | No good backup 2 hours after one was due |
 | Server unreachable | The client has not reached it for 10 minutes |
 | Client missing | The server has not heard from it for 10 minutes (add the server to get this) |
-| Storage low | 85% full. Change it on the BackUpHub page |
+| Storage low | The server's disk is 85% full. Change it on the server's page |
+| Quota nearly full, or full | 90% and 100% of the client's [quota](#quotas) |
 | Storage service stopped | It is restarted automatically. You hear about it if it stays down |
 | BackUpHub unreachable | Home Assistant could not read it 5 times in a row, about 5 minutes |
 
@@ -168,7 +180,7 @@ You need the [Home Assistant app](https://companion.home-assistant.io) on your p
 |---|---|
 | Backup problem | On if anything above is wrong. Its `summary` attribute says what |
 | Backup server / *client* connection | Whether the other machine is connected |
-| Backup storage used / free | The server's backup disk |
+| Backup storage used / free | The server's backup disk, or the client's quota if it has one |
 | *Job* status | Never run, running, OK, some files skipped, or failed |
 | *Job* last good backup | When it last worked |
 

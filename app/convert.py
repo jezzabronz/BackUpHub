@@ -29,6 +29,8 @@ def convert(repo, wanted, store, root, progress, stopping):
         for n, (when, snapshot) in enumerate(todo, 1):
             shutil.rmtree(unpacked, ignore_errors=True)
             need, (free, keep) = repo.size(snapshot), _room(store.root)
+            # The unchanged files of later backups are shared, so only the first is sure to need its full size.
+            store.check_quota(0 if store.snapshots() else need)
             if need > free - keep:
                 raise ReadableError(f"Not enough space on the server's backup disk to unencrypt the backup from {when:%Y-%m-%d %H:%M}. "
                                     f"It needs {_gib(need)} and {_gib(free)} is free. {_gib(keep)} is always left free.")
