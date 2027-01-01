@@ -535,32 +535,154 @@ function hostPicker(chosen) {
   return [files.node, el("h3", { textContent: "To back up" }), picked];
 }
 
+// The fewest removed and added lines that turn a into b: ["=", line, nr in a, nr in b], ["-", line, nr in a] and ["+", line, 0, nr in b].
+// Null if they have too little in common to line up.
+function diffLines(a, b, most = 3000) {
+  let top = 0, end = 0;
+  while (top < a.length && top < b.length && a[top] === b[top]) top++;
+  while (end < a.length - top && end < b.length - top && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+  const n = a.length - top - end, m = b.length - top - end, far = Math.min(n + m, most), at = far + 1, v = new Int32Array(2 * far + 3), steps = [], middle = [];
+  let found = n + m === 0;
+  for (let d = 0; d <= far && !found; d++) {
+    steps.push(v.slice(at - d - 1, at + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[at + k - 1] < v[at + k + 1]) ? v[at + k + 1] : v[at + k - 1] + 1;
+      while (x < n && x - k < m && a[top + x] === b[top + x - k]) x++;
+      v[at + k] = x;
+      if (x >= n && x - k >= m) { found = true; break; }
+    }
+  }
+  if (!found) return null;
+  for (let d = steps.length - 1, x = n, y = m; d >= 0; d--) {
+    const was = steps[d], value = k => was[k + d + 1], k = x - y, down = k === -d || (k !== d && value(k - 1) < value(k + 1)), from = down ? k + 1 : k - 1, px = d ? value(from) : 0, py = d ? px - from : 0;
+    while (x > px && y > py && (d === 0 || x - 1 >= px + (down ? 0 : 1) && y - 1 >= py + (down ? 1 : 0))) { x--; y--; middle.push(["=", a[top + x], top + x + 1, top + y + 1]); }
+    if (d) { if (down) { y--; middle.push(["+", b[top + y], 0, top + y + 1]); } else { x--; middle.push(["-", a[top + x], top + x + 1, 0]); } }
+  }
+  middle.reverse();
+  const out = [];
+  for (let i = 0; i < top; i++) out.push(["=", a[i], i + 1, i + 1]);
+  // Within one change, everything removed comes before everything added.
+  for (let i = 0; i < middle.length;) {
+    if (middle[i][0] === "=") { out.push(middle[i++]); continue; }
+    let j = i; while (j < middle.length && middle[j][0] !== "=") j++;
+    const run = middle.slice(i, j); out.push(...run.filter(l => l[0] === "-"), ...run.filter(l => l[0] === "+")); i = j;
+  }
+  for (let i = end; i > 0; i--) out.push(["=", a[a.length - i], a.length - i + 1, b.length - i + 1]);
+  return out;
+}
+// What changed between two texts, as in a code review.
+function diffView(before, after) {
+  const lines = t => { const l = t.split("\n"); if (l.at(-1) === "") l.pop(); return l; }, many = (n, what) => n.toLocaleString() + (n === 1 ? " line " : " lines ") + what;
+  if (before === after) return soft("The text is the same in both versions. Only the file's date changed.");
+  const diff = diffLines(lines(before), lines(after));
+  if (!diff) return soft("These versions have too little in common to compare line by line.");
+  const added = diff.filter(l => l[0] === "+").length, removed = diff.filter(l => l[0] === "-").length;
+  if (!added && !removed) return soft("Only the line break at the very end differs.");
+  const row = ([sign, text, from, to], other) => {
+    const cell = el("td", { className: "code" }), clean = t => t.replace(/\r/g, "\u240d");
+    text = clean(text);
+    if (other === undefined) cell.textContent = text;
+    else {  // a changed line: mark the part that differs
+      other = clean(other);
+      let s = 0, e = 0;
+      while (s < text.length && s < other.length && text[s] === other[s]) s++;
+      while (e < text.length - s && e < other.length - s && text.at(-1 - e) === other.at(-1 - e)) e++;
+      cell.append(text.slice(0, s), s + e > 0 ? el("mark", { textContent: text.slice(s, text.length - e) }) : text.slice(s, text.length - e), text.slice(text.length - e));
+    }
+    return el("tr", { className: { "+": "added", "-": "removed", "=": "" }[sign] }, el("td", { className: "nr", textContent: from || "" }), el("td", { className: "nr", textContent: to || "" }), el("td", { className: "sign", textContent: sign === "=" ? "" : sign === "-" ? "\u2212" : "+" }), cell);
+  };
+  const body = el("tbody"), LIMIT = 6000, NEAR = 3;
+  // Long unchanged parts stay folded until they are asked for, a few hundred lines at a time.
+  const fold = list => {
+    const tr = el("tr", { className: "fold" }), more = el("button", { type: "button", className: "link", textContent: "Show " + many(list.length, "that did not change") });
+    more.onclick = () => { tr.replaceWith(...list.slice(0, 500).map(l => row(l)), ...(list.length > 500 ? [fold(list.slice(500))] : [])); };
+    tr.append(el("td", { colSpan: 4 }, more));
+    return tr;
+  };
+  let i = 0;
+  while (i < diff.length && body.childElementCount < LIMIT) {
+    let j = i;
+    if (diff[i][0] === "=") {
+      while (j < diff.length && diff[j][0] === "=") j++;
+      const head = i ? NEAR : 0, tail = j < diff.length ? NEAR : 0, part = diff.slice(i, j);
+      if (part.length > head + tail + 2) body.append(...part.slice(0, head).map(l => row(l)), fold(part.slice(head, part.length - tail)), ...part.slice(part.length - tail, tail ? undefined : part.length - tail).map(l => row(l)));
+      else body.append(...part.map(l => row(l)));
+    } else {
+      while (j < diff.length && diff[j][0] !== "=") j++;
+      const run = diff.slice(i, j), gone = run.filter(l => l[0] === "-"), come = run.filter(l => l[0] === "+"), pairs = gone.length === come.length;
+      body.append(...[...gone.map((l, n) => row(l, pairs ? come[n][1] : undefined)), ...come.map((l, n) => row(l, pairs ? gone[n][1] : undefined))].slice(0, LIMIT));
+    }
+    i = j;
+  }
+  return el("div", {}, el("p", { className: "changes" }, el("span", { className: "ok", textContent: "+ " + many(added, "added") }), el("span", { className: "failed", textContent: "\u2212 " + many(removed, "removed") })),
+    el("table", { className: "diff" }, body), body.childElementCount >= LIMIT && soft("There are more changes than can be shown here. Download both versions to see them all."));
+}
+
 // Shows a file over the page. Photos and videos lead to the next photo or video in the folder, and other files to the next file.
 // at(file) says which backup a file is in, and its path there.
-const FORMATS = { pdf: "pdf", video: "mp4 m4v webm ogv mov", audio: "mp3 m4a aac ogg oga opus wav flac" }, TEXT_LIMIT = 1 << 20;
-function viewer(mates, first, at) {
+const FORMATS = { pdf: "pdf", video: "mp4 m4v webm ogv mov", audio: "mp3 m4a aac ogg oga opus wav flac" }, TEXT_LIMIT = 1 << 20, COMPARE_LIMIT = 4 << 20;
+function viewer(mates, first, at, comparing = false) {
   const format = n => { const ext = n.name.split(".").pop().toLowerCase(); return n.view === "text" ? "text" : n.view === "page" && ext !== "svg" ? "page" : Object.keys(FORMATS).find(f => FORMATS[f].split(" ").includes(ext)) || "image"; };
   const visual = n => ["image", "video"].includes(format(n)), list = (mates || [first]).filter(n => n === first || (!n.dir && n.view && visual(n) === visual(first)));
   const url = (n, show) => { const a = at(n); return "/api" + a.from + "/download?" + (show ? "show=true&" : "") + "path=" + encodeURIComponent(a.path); };
   const title = el("strong"), count = el("span", { className: "soft", role: "status" }), stage = el("div", { className: "stage" }), tab = el("a", { target: "_blank", rel: "noopener", textContent: "New tab" }), save = el("a", { textContent: "Download" });
-  let i = list.indexOf(first), stop = new AbortController(), x0 = null;
+  let i = list.indexOf(first), stop = new AbortController(), plain = stop, x0 = null;
   const fail = (signal, text) => { if (!signal.aborted) stage.replaceChildren(el("p", { className: "sorry", textContent: text || "Your browser could not show this file. Download it instead." })); };
-  async function text(n, signal) {
-    const r = await fetch(url(n, true), { signal });
+  async function read(from, limit, signal) {
+    const r = await fetch(from, { signal });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || "This file could not be opened");
     const reader = r.body.getReader(), decode = new TextDecoder();
     let out = "", got = 0, done = false;
-    while (got < TEXT_LIMIT && !done) { const part = await reader.read(); done = part.done; if (!done) { got += part.value.length; out += decode.decode(part.value, { stream: true }); } }
+    while (got < limit && !done) { const part = await reader.read(); done = part.done; if (!done) { got += part.value.length; out += decode.decode(part.value, { stream: true }); } }
     if (!done) reader.cancel().catch(() => {});
+    return [out, done];
+  }
+  async function text(n, signal) {
+    const [out, done] = await read(url(n, true), TEXT_LIMIT, signal);
     if (!signal.aborted) stage.replaceChildren(el("div", { className: "text" }, !done && soft("Only the start is shown, because the file is large. Download it to see the rest."), el("pre", { textContent: out || "This file is empty.", tabIndex: 0 })));
   }
+  // Text that has an older version can be compared with it.
+  const compare = el("button", { type: "button", hidden: true });
+  const same = (v, n) => n.mtime && v.size === n.size && Math.abs(v.mtime - (typeof n.mtime === "string" ? Date.parse(n.mtime) / 1000 : n.mtime)) < .002;
+  async function lookBack(n, signal) {
+    const a = at(n), cut = a.from.lastIndexOf("/"), src = a.from.slice(0, cut), snap = a.from.slice(cut + 1);
+    await new Promise(done => setTimeout(done, n.versions ? 0 : 400));  // not for every file that is only passed on the way
+    if (signal.aborted) return;
+    const all = n.versions || await api("GET", src + "/versions?path=" + encodeURIComponent(a.path));
+    let now = all.findIndex(v => v.snapshot === snap); if (now < 0) now = all.findIndex(v => same(v, n));
+    const older = now < 0 ? [] : all.slice(now + 1);
+    if (signal.aborted || !older.length) return;
+    const back = () => go(i), open = () => differences(n, src, a.path, older, signal).catch(e => fail(signal, e.message));
+    compare.textContent = "Compare with previous"; compare.hidden = false;
+    compare.onclick = () => { compare.textContent = "Show the file"; compare.onclick = back; open(); };
+    if (comparing) { comparing = false; compare.onclick(); }
+  }
+  async function differences(n, src, path, older, signal) {
+    const pick = field("Compared with the version from", {}, "select"), out = el("div", {}, soft("Comparing..."));
+    pick.input.append(...older.map((v, x) => el("option", { value: x, textContent: when(v.mtime) + (x ? "" : " (previous)") })));
+    plain.abort();  // the file may still be loading, and must not take the place of the comparison
+    stage.className = "stage text"; stage.replaceChildren(el("div", { className: "text" }, el("div", { className: "when" }, ...pick.node), out));
+    const after = read(url(n, true), COMPARE_LIMIT, signal);
+    let asked = 0;
+    const show = async () => {
+      const mine = ++asked, v = older[pick.input.value];
+      out.replaceChildren(soft("Comparing..."));
+      const [[new_, all], [old, whole]] = await Promise.all([after, read("/api" + src + "/" + v.snapshot + "/download?show=true&path=" + encodeURIComponent(path), COMPARE_LIMIT, signal)]);
+      if (mine === asked && !signal.aborted) out.replaceChildren(all && whole ? diffView(old, new_) : soft("This file is too large to compare here. Download both versions instead."));
+    };
+    pick.input.onchange = () => show().catch(e => fail(signal, e.message));
+    await show();
+  }
   function go(to) {
-    stop.abort(); stop = new AbortController();
+    const held = document.activeElement;
+    if (held === compare || stage.contains(held)) close.focus();  // these go away, and the arrow keys have to keep working
+    stop.abort(); plain.abort(); stop = new AbortController(); plain = new AbortController(); compare.hidden = true;
     i = (to + list.length) % list.length;
     const n = list[i], signal = stop.signal, f = format(n), src = url(n, true);
     title.textContent = n.name; count.textContent = list.length > 1 ? (i + 1) + " of " + list.length : ""; tab.href = src; save.href = url(n);
     stage.className = "stage " + f;
-    if (f === "text") { stage.replaceChildren(soft("Loading...")); text(n, signal).catch(e => fail(signal, e.message)); return; }
+    if (["text", "page"].includes(n.view)) lookBack(n, signal).catch(() => {});  // the file itself can still be read
+    if (f === "text") { stage.replaceChildren(soft("Loading...")); const s = plain.signal; text(n, s).catch(e => fail(s, e.message)); return; }
     if (f === "pdf" || f === "page") {
       const frame = el("iframe", { title: n.name });
       if (f === "page") frame.setAttribute("sandbox", "");  // nothing in a web page from a backup may run
@@ -573,12 +695,12 @@ function viewer(mates, first, at) {
     shown.src = src; stage.replaceChildren(shown);
   }
   const arrow = (text, label, by) => { const b = el("button", { type: "button", className: "arrow", textContent: text, hidden: list.length < 2 }); b.setAttribute("aria-label", label); b.onclick = () => go(i + by); return b; };
-  const close = el("button", { type: "button", textContent: "Close" }), box = el("dialog", { className: "viewer" }, el("div", { className: "top" }, el("div", {}, title, count), el("div", { className: "row" }, tab, save, close)), el("div", { className: "middle" }, arrow("\u2039", "Previous", -1), stage, arrow("\u203a", "Next", 1)));
+  const close = el("button", { type: "button", textContent: "Close" }), box = el("dialog", { className: "viewer" }, el("div", { className: "top" }, el("div", {}, title, count), el("div", { className: "row" }, compare, tab, save, close)), el("div", { className: "middle" }, arrow("\u2039", "Previous", -1), stage, arrow("\u203a", "Next", 1)));
   box.setAttribute("aria-label", "File viewer");
   close.onclick = () => box.close();
   box.onclick = e => { if (e.target === box) box.close(); };
-  box.onclose = () => { stop.abort(); stage.replaceChildren(); box.remove(); };
-  box.onkeydown = e => { const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (by && list.length > 1 && !e.target.closest("video,audio")) { e.preventDefault(); go(i + by); } };
+  box.onclose = () => { stop.abort(); plain.abort(); stage.replaceChildren(); box.remove(); };
+  box.onkeydown = e => { const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (by && list.length > 1 && !e.target.closest("video,audio,select")) { e.preventDefault(); go(i + by); } };
   stage.addEventListener("touchstart", e => { x0 = e.touches.length === 1 && visual(list[i]) ? e.touches[0].clientX : null; }, { passive: true });
   stage.addEventListener("touchend", e => { const dx = x0 === null ? 0 : e.changedTouches[0].clientX - x0; x0 = null; if (Math.abs(dx) > 60 && list.length > 1) go(i + (dx < 0 ? 1 : -1)); });
   document.body.append(box); box.showModal(); close.focus(); go(i);
@@ -604,7 +726,8 @@ function restorer(targets) {
     ask.replaceChildren(el("h3", { textContent: "Versions of " + path }), ...(found.length ? found.map((v, i) => el("div", { className: "item version" },
       el("div", {}, el("strong", { textContent: "Modified " + when(v.mtime) + (i ? "" : " (newest kept)") }),
         soft(size(v.size) + ". In " + (v.backups === 1 ? "the backup from " + when(v.last) : v.backups + " backups, " + when(v.first) + " to " + when(v.last)))),
-      el("div", { className: "row" }, show({ ...v, name: path.split("/").pop() }, null, () => ({ from: src + "/" + v.snapshot, path })), link(src + "/" + v.snapshot, path, "Download"),
+      el("div", { className: "row" }, show({ ...v, name: path.split("/").pop(), versions: found }, null, () => ({ from: src + "/" + v.snapshot, path })),
+        ["text", "page"].includes(v.view) && i < found.length - 1 && button("Compare with previous", () => viewer(null, { ...v, name: path.split("/").pop(), versions: found }, () => ({ from: src + "/" + v.snapshot, path }), true)), link(src + "/" + v.snapshot, path, "Download"),
         button("Restore this version", () => askRestore(path, src + "/" + v.snapshot))))) : [soft("No backup holds this file.")]),
       el("div", { className: "row" }, button("Close", () => ask.replaceChildren())));
     ask.scrollIntoView({ block: "center" });

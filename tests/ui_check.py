@@ -231,6 +231,12 @@ try:
         expect(c.get_by_role("dialog").get_by_text("first", exact=True)).to_be_visible()
         expect(c.get_by_role("button", name="Next")).to_have_count(0)
         c.get_by_role("dialog").get_by_role("button", name="Close").click()
+        # What changed since the version before, as in a code review. The oldest has nothing to compare with.
+        expect(c.get_by_role("button", name="Compare with previous")).to_have_count(1)
+        c.locator(".version").first.get_by_role("button", name="Compare with previous").click()
+        expect(c.locator(".diff .removed .code")).to_have_text("first")
+        expect(c.locator(".diff .added .code")).to_have_text("second!")
+        c.keyboard.press("Escape")
         c.locator(".version").last.get_by_role("button", name="Restore this version").click()
         c.get_by_label("New folder").fill("older")
         c.get_by_role("button", name="Start restore").click()
@@ -405,6 +411,14 @@ try:
             return out + b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % n for n in at) + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % len(out)
         extras = {"a.png": png((200, 90, 30)), "b.png": png((30, 120, 200)), "c.png": png((40, 150, 90)), "broken.jpg": b"not a picture", "long.txt": b"line of text\n" * 200000, "fake.txt": b"\0\1\2" * 50,
                   "page.html": b"<title>t</title><p>page shown</p><script>parent.document.title = 'ran'</script>", "paper.pdf": pdf()}
+        # A program with two older versions, in the two backups before the newest.
+        others = s.evaluate("async src => (await (await fetch('/api/server/sources/' + src.join('.') + '/snapshots')).json()).map(x => x.id)", src)[1:3]
+        code = [f"line {n}" for n in range(1, 81)]
+        texts = [code, [*code[:39], "line 40, now longer", *code[40:60], *code[62:], "<b>new</b> last line"]]
+        for folder, lines in zip((newest, *(newest.replace(latest, o) for o in others)), (texts[1], texts[0], code[:10])):
+            with open(f"{folder}/program.py", "w") as f:
+                f.write("\n".join(lines) + "\n")
+            os.utime(f"{folder}/program.py", (time.time() - len(lines),) * 2)
         for name, data in extras.items():
             with open(f"{newest}/{name}", "wb") as f:
                 f.write(data)
@@ -434,6 +448,30 @@ try:
         assert 1 << 20 <= s.evaluate("document.querySelector('.stage pre').textContent.length") < 2400000
         s.screenshot(path=f"{SHOTS}/viewer-text.png")
         s.keyboard.press("Escape")
+        entry("program.py").dblclick()
+        expect(box.get_by_text("line 80")).to_be_visible()
+        box.get_by_role("button", name="Compare with previous").click()
+        expect(box.get_by_text("2 lines added")).to_be_visible()
+        expect(box.get_by_text("3 lines removed")).to_be_visible()
+        expect(s.locator(".diff .removed .code")).to_have_text(["line 40", "line 61", "line 62"])
+        expect(s.locator(".diff .added .code")).to_have_text(["line 40, now longer", "<b>new</b> last line"])
+        expect(s.locator(".diff mark").last).to_have_text(", now longer")
+        s.screenshot(path=f"{SHOTS}/compare.png")
+        expect(s.locator(".diff").get_by_text("line 20", exact=True)).to_have_count(0)
+        box.get_by_role("button", name="Show 36 lines that did not change").click()
+        expect(s.locator(".diff").get_by_text("line 20", exact=True)).to_be_visible()
+        box.get_by_label("Compared with the version from").select_option(index=1)
+        expect(box.get_by_text("69 lines added")).to_be_visible()
+        s.set_viewport_size({"width": 390, "height": 800})
+        s.screenshot(path=f"{SHOTS}/compare-phone.png")
+        s.set_viewport_size({"width": 1100, "height": 900})
+        box.get_by_role("button", name="Show the file").click()
+        expect(box.get_by_role("button", name="Compare with previous")).to_be_visible()
+        s.keyboard.press("ArrowRight")  # a file without an older version
+        expect(box.get_by_text("program.py")).to_have_count(0)
+        s.wait_for_timeout(1000)
+        expect(box.get_by_role("button", name="Compare with previous")).to_have_count(0)
+        s.keyboard.press("Escape")
         before = len(problems)
         entry("fake.txt").dblclick()
         expect(box.get_by_text("This file is not text")).to_be_visible()
@@ -461,6 +499,8 @@ try:
         s.set_viewport_size({"width": 1100, "height": 900})
         for name in extras:
             os.remove(f"{newest}/{name}")
+        for folder in (newest, *(newest.replace(latest, o) for o in others)):
+            os.remove(f"{folder}/program.py")
         s.locator(".entry", has_text=EVIL).click()
         with s.expect_download() as d:
             s.get_by_role("link", name="Download", exact=True).click()
