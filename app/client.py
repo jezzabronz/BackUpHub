@@ -17,7 +17,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import monitor, places, tunnel
+from . import copies, monitor, places, tunnel
 from .browser import Browser, guarded
 from .core import DB
 from .encrypted import Restic, ResticError
@@ -41,8 +41,8 @@ class PairCode(BaseModel):
 
 class Job(BaseModel):
     name: str = Field(min_length=1, max_length=60)
-    kind: Literal["encrypted", "readable"]
-    paths: list[str] = Field(min_length=1)
+    kind: Literal["encrypted", "readable", "copies"]
+    paths: list[str] = []  # not used by copies, which are of the server on this machine
     excludes: list[str] = []
     schedule: Schedule = Schedule()
     unencrypt: bool = False  # when switching to readable, also convert the backups already made
@@ -91,13 +91,38 @@ def build(data, require, port, web_cert_path):
         return httpx.Client(base_url=f"https://{s['host']}:{s['port']}", verify=pinned_context(s["web_cert"]),
                             headers={"Authorization": f"Bearer {s['token']}"}, timeout=60, proxy=route.url(), **options)
 
-    def send_readable(j, paths, skip, on_progress):
+    server_data = os.environ.get("HUB_SERVER_DATA")  # set when this machine is a server too
+
+    def send_folder(uid, name, root, filter_text, on_progress):
         s = db.get("server")
         if not s:
             raise HTTPException(409, "Pair with a server first")
-        filter_text = tunnel.rules([outside(p) for p in paths], j["excludes"], [outside(p) for p in skip])
-        return tunnel.send(f"wss://{s['host']}:{s['port']}/api/agent/readable/{j['uid']}?name={urllib.parse.quote(j['name'], safe='')}",
-                           pinned_context(s["web_cert"]), s["token"], browser.root, filter_text, on_progress, route.url())
+        return tunnel.send(f"wss://{s['host']}:{s['port']}/api/agent/readable/{uid}?name={urllib.parse.quote(name, safe='')}",
+                           pinned_context(s["web_cert"]), s["token"], root, filter_text, on_progress, route.url())
+
+    def send_readable(j, paths, skip, on_progress):
+        return send_folder(j["uid"], j["name"], browser.root, tunnel.rules([outside(p) for p in paths], j["excludes"], [outside(p) for p in skip]), on_progress)
+
+    def send_copies(run):
+        """Returns warnings. One job that cannot be sent does not hold up the others."""
+        if not server_data:
+            raise ResticError("There is no backup server on this machine any more")
+        todo, failed, warnings = copies.parts(os.environ.get("HUB_STORAGE", "/storage"), server_data), [], []
+        if not todo:
+            raise ResticError("This server has no backups to copy yet")
+        for n, (uid, name, folder) in enumerate(todo, 1):
+            shown = name.removesuffix(copies.MARK)
+
+            def on_progress(p, n=n, shown=shown):
+                done, total = p["bytes_done"], p["bytes_total"]
+                progress[run] = {**p, "percent": min(99, int(100 * done / total)) if total else None, "step": f"Copying {n} of {len(todo)}: {shown}"}
+            try:
+                warnings += [f"{shown}: {w}" for w in send_folder(uid, name, folder, tunnel.rules(["/"], [], []), on_progress)[1]]
+            except Exception as e:
+                failed.append(f"{shown}: {getattr(e, 'detail', None) or e or type(e).__name__}")
+        if failed:
+            raise ResticError(f"{len(failed)} of {len(todo)} copies failed. " + "\n".join(failed))
+        return warnings
 
     def job_row(jid):
         rows = db.q("SELECT * FROM jobs WHERE id=?", jid)
@@ -234,6 +259,8 @@ def build(data, require, port, web_cert_path):
                 check_quota()
                 summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"], skip=skip)
                 snapshot = summary["snapshot_id"]
+            elif j["kind"] == "copies":
+                warnings = send_copies(run)
             else:
                 engine(j)
                 problem = unencrypt(j, run)
@@ -268,7 +295,7 @@ def build(data, require, port, web_cert_path):
     @ui.get("/client")
     def overview():
         s, now = db.get("server"), status()
-        return {"server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
+        return {"has_server": bool(server_data), "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
@@ -365,7 +392,16 @@ def build(data, require, port, web_cert_path):
         except OSError as e:
             raise HTTPException(400, e.strerror) from None
 
-    def check(body):
+    def check(body, old=None):
+        if old and (old["kind"] == "copies") != (body.kind == "copies"):
+            raise HTTPException(400, "This job cannot be changed to that kind. Add a new one")
+        if body.kind == "copies":
+            if not server_data:
+                raise HTTPException(400, "This machine is not a backup server")
+            body.paths, body.excludes = [], []
+            return
+        if not body.paths:
+            raise HTTPException(422, "Add at least one file or folder")
         paths = [outside(inside(p)) for p in body.paths]
         if body.kind == "readable":
             guarded(tunnel.rules, paths, body.excludes, [])
@@ -380,7 +416,7 @@ def build(data, require, port, web_cert_path):
     @ui.put("/client/jobs/{jid}")
     def edit_job(jid: int, body: Job):
         old = job_row(jid)
-        check(body)
+        check(body, old)
         waiting = old["convert"] if body.kind == "readable" else None
         if body.kind == "readable" and old["kind"] == "encrypted" and body.unencrypt:
             made = [r["snapshot"] for r in db.q("SELECT snapshot FROM runs WHERE job=? AND snapshot IS NOT NULL", jid)]

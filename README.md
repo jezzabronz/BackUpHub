@@ -10,6 +10,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Live progress**: a progress bar and the file being backed up right now.
 - **Browse and restore from either machine**, as normal files. If the client dies, the server's page has a full recovery guide.
 - **Remote clients**: back up from another network through Tailscale, built in, with no router ports to open.
+- **Servers can back up to other servers**, and one machine can be a server and a client at once.
 - **Quotas and graphs**: give each client its own share of the disk, and see how it fills up over time.
 - **Trash can** for each job: deleted files stay restorable for 6 months, or as long as you choose.
 - **Old backups thinned out** to daily, weekly and monthly ones, by the server only.
@@ -156,6 +157,31 @@ If a client and its server are on different networks, connect both to [Tailscale
 Clients that are already paired do not need to pair again. Connect both machines while they can still reach each other, and the client learns the server's Tailscale address by itself. It connects directly when it can, and through Tailscale when it cannot, so you can move the server to another place later.
 
 The server still needs an address under **Storage**, even if every client is remote.
+
+### Server and client on one machine
+
+One machine can store backups for others and also back up to another server. Use this to keep a second copy of your backups somewhere else, or to have two machines back each other up.
+
+For a new installation, follow [Install the server](#1-install-the-server) but download `docker-compose.both.yml` instead of `docker-compose.server.yml`. For a machine that already runs BackUpHub:
+
+1. In `docker-compose.yml`, change `HUB_ROLE` to `both`.
+2. Under `ports`, make sure there are `"8443:8443"`, `"8444:8444"` and `"8200:8200"`.
+3. Under `volumes`, add what is missing from [`docker-compose.both.yml`](docker-compose.both.yml): `/storage` if it was only a client, or `/:/host:ro,rslave` if it was only a server.
+4. Run `docker compose up -d`, and get the setup code for the new page from `docker compose logs`.
+
+What was there before keeps its page on port 8443, its login and its settings. The new page is on port 8444 and has its own login. Each page links to the other. Connect each one to Home Assistant, and to Tailscale if you use it, separately.
+
+### Copy a server's backups to another server
+
+1. Set the machine up as a server and a client, as above.
+2. On its **client** page, pair it with the other server.
+3. Under **Copy this server's backups to the other server**, choose a schedule and **Save copy job**.
+
+It sends the newest backup of every job, and new jobs are included by themselves. The other server keeps its own dated history and trash can of them, so you can thin and restore them there as usual. They end in "(server copy)".
+
+- **Readable backups are readable on the other server too.** Encrypted ones stay encrypted. To open one from the copy, download its newest dated folder and use it as a [restic repository](#if-a-machine-dies) with the original client's recovery key.
+- Copies are never copied again, so two servers can safely copy to each other.
+- An encrypted backup that is running during the copy may be incomplete in that copy. The next copy completes it, so choose a time when no backups run.
 
 ### Quotas
 

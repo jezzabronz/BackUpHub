@@ -1,4 +1,8 @@
 import os
+import signal
+import subprocess
+import sys
+import time
 from contextlib import asynccontextmanager
 
 import uvicorn
@@ -10,10 +14,39 @@ from . import certs, client, server
 from .core import DB, auth_router
 
 
+def both():
+    """A server and a client side by side, each with its own page, login and settings. The one that was here first keeps
+    its settings folder and its port, and the other gets a folder inside that one and the second port."""
+    data = os.environ.get("HUB_DATA", "/data")
+    ports = os.environ.get("HUB_PORT", "8443"), os.environ.get("HUB_SECOND_PORT", "8444")
+    client_first = os.path.exists(os.path.join(data, "client.db")) and not os.path.exists(os.path.join(data, "server.db"))
+    first, second = ("client", "server") if client_first else ("server", "client")
+    folders = {first: data, second: os.path.join(data, second)}
+    port = {first: ports[0], second: ports[1]}
+    os.makedirs(folders[second], mode=0o700, exist_ok=True)
+    procs = [subprocess.Popen([sys.executable, "-m", "app"], env={
+        **os.environ, "HUB_ROLE": role, "HUB_DATA": folders[role], "HUB_PORT": port[role], "HUB_OTHER_PORT": port[other],
+        "HUB_SERVER_DATA": folders["server"], "HUB_SOCKS_PORT": "1055" if role == first else "1056"})
+        for role, other in ((first, second), (second, first))]
+
+    def stop(*_):
+        for p in procs:
+            p.terminate()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    # If one ends, so does the other, and Docker starts both again.
+    while all(p.poll() is None for p in procs):
+        time.sleep(0.5)
+    stop()
+    raise SystemExit(max(abs(p.wait()) for p in procs))
+
+
 def main():
     role = os.environ.get("HUB_ROLE", "")
+    if role == "both":
+        return both()
     if role not in ("client", "server"):
-        raise SystemExit("HUB_ROLE must be 'client' or 'server'")
+        raise SystemExit("HUB_ROLE must be 'client', 'server' or 'both'")
     data, port = os.environ.get("HUB_DATA", "/data"), int(os.environ.get("HUB_PORT", "8443"))
     os.makedirs(data, mode=0o700, exist_ok=True)
     crt, key = os.path.join(data, "web.crt"), os.path.join(data, "web.key")

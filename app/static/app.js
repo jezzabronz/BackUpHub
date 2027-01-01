@@ -246,7 +246,7 @@ const POLICY = `"tagOwners": {
   "tag:backuphub-client": ["autogroup:admin"]
 },
 "grants": [
-  {"src": ["tag:backuphub-client"], "dst": ["tag:backuphub-server"], "ip": ["tcp:8443", "tcp:8200"]}
+  {"src": ["tag:backuphub-client"], "dst": ["tag:backuphub-server"], "ip": ["tcp:PORT", "tcp:8200"]}
 ],`;
 async function keepPage(c) {
   const k = await api("GET", "/server/clients/" + c.id + "/keep"), on = el("input", { type: "checkbox", checked: k.enabled }), out = el("div");
@@ -290,7 +290,7 @@ async function tailnetCard(role, reload) {
     })));
   return card("Remote access", intro, el("details", {}, el("summary", { textContent: "How to get a key" }), el("ol", {},
     step("Create a free account at Tailscale.", el("p", {}, link("https://tailscale.com", "tailscale.com"), ". Use the same account for the server and its clients.")),
-    step("Once per account, limit what clients can reach.", para("In the Tailscale console, open the access controls and add this. If tagOwners or grants is already there, add the lines inside it instead."), code(POLICY),
+    step("Once per account, limit what clients can reach.", para("In the Tailscale console, open the access controls and add this. If tagOwners or grants is already there, add the lines inside it instead."), code(POLICY.replace("PORT", role === "server" ? location.port || "443" : "8443")),
       para("A new account also has a rule that lets every device reach every other. In that rule, change the \"src\" from \"*\" to \"autogroup:member\". Your own devices keep working, and BackUpHub clients can then reach only the backup server. Without this step, clients can reach all your devices.")),
     step("Make a key.", el("p", {}, "On the ", link("https://console.tailscale.com/admin/settings/keys", "Keys page"), ", choose Generate auth key. Turn on Tags and choose " + tag + ". Leave Reusable and Ephemeral off.")),
     step("Paste it here."))), key.node,
@@ -465,6 +465,10 @@ async function browse(title, src, back, archives, extra) {
 }
 
 function jobForm(j, clock) {
+  if (j.kind === "copies") {
+    const name = field("Name", { value: j.name }), sched = scheduleEditor(j.schedule, clock);
+    return { node: [...name.node, ...sched.node], value: () => ({ name: name.input.value.trim(), kind: "copies", paths: [], excludes: [], schedule: sched.value() }) };
+  }
   const chosen = new Set(j.paths), name = field("Name", { placeholder: "Photos", value: j.name }), kind = field("Storage", {}, "select");
   const ex = field("Leave out (one pattern per line)", { rows: 3, placeholder: "cache", value: j.excludes.join("\n") }, "textarea"), sched = scheduleEditor(j.schedule, clock);
   kind.input.append(el("option", { value: "encrypted", textContent: "Encrypted, on the server" }), el("option", { value: "readable", textContent: "Readable, on the server" }));
@@ -545,9 +549,9 @@ async function clientPage() {
     const last = {}; d.runs.forEach(r => last[r.job] ??= r);
     jobs.replaceChildren(...(d.jobs.length ? d.jobs.map(j => {
       const r = last[j.id];
-      return el("div", { className: "item" }, el("div", {}, el("strong", { textContent: j.name }), soft((j.kind === "readable" ? "Readable, on the server: " : j.kind === "encrypted" ? "Encrypted, on the server: " : "No longer supported: ") + j.paths.join(", ")), soft(describe(j.schedule) + (j.next ? ". Next: " + when(j.next) : "")),
+      return el("div", { className: "item" }, el("div", {}, el("strong", { textContent: j.name }), soft((j.kind === "readable" ? "Readable, on the server: " : j.kind === "copies" ? "Newest backup of every job on this server" : j.kind === "encrypted" ? "Encrypted, on the server: " : "No longer supported: ") + j.paths.join(", ")), soft(describe(j.schedule) + (j.next ? ". Next: " + when(j.next) : "")),
         r ? el("div", { className: r.status, textContent: r.status === "running" ? "Running" : "Last run " + r.status + ", " + when(r.finished) }) : soft("Never run")),
-        el("div", { className: "row" }, button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Edit", () => editPage(j, d.clock)), button("Browse and restore", () => browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "encrypted" ? ["zip", "tar"] : ["tar"]))));
+        el("div", { className: "row" }, button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Edit", () => editPage(j, d.clock)), button("Browse and restore", () => j.kind === "copies" ? allBackups() : browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "encrypted" ? ["zip", "tar"] : ["tar"]))));
     }) : [soft("No backup jobs yet. Add one below.")]));
     runs.replaceChildren(...(d.runs.length ? d.runs.slice(0, 15).map(r => el("div", { className: "item" }, el("div", {}, names[r.job] || "Job " + r.job, soft(when(r.started)), r.message && soft(r.message)), el("span", { className: r.status, textContent: r.status }))) : [soft("Nothing has run yet.")]));
   };
@@ -555,10 +559,14 @@ async function clientPage() {
   await watch();
   const pairCode = field("Pairing code from the server", { rows: 3 }, "textarea");
   const recovery = field("Recovery key (only when replacing a lost machine)", { type: "password", autocomplete: "off" }), form = jobForm({ name: "", kind: "encrypted", paths: [], excludes: [], schedule: OFF }, s.clock);
+  const copying = jobForm({ name: "Copy of this server's backups", kind: "copies", schedule: { ...OFF, freq: "daily", time: "04:00" } }, s.clock);
+  const copyCard = s.has_server && s.server && !s.jobs.some(j => j.kind === "copies") ? [card("Copy this server's backups to the other server",
+    soft("Sends the newest backup of every job that other machines keep here. The other server keeps its own dated history of them. Readable backups can be read there too. Encrypted ones stay encrypted."), ...copying.node,
+    el("div", { className: "row" }, button("Save copy job", async () => { await api("POST", "/client/jobs", copying.value()); await clientPage(); }, "primary")))] : [];
   const pairing = s.server
     ? card("Server", el("div", { className: "ok", textContent: "Paired with " + s.server.host + (s.server.via === "tailscale" ? ", through Tailscale" : "") }), el("div", { className: "row" }, button("Browse all backups", allBackups), button("Show recovery key", async () => showKey((await api("GET", "/client/recovery-key")).recovery_key))), keyOut)
     : card("Pair with a server", pairCode.node, recovery.node, el("div", { className: "row" }, button("Pair", async () => { const r = await api("POST", "/client/pair", { code: pairCode.input.value, recovery_key: recovery.input.value }); await clientPage(); main.prepend(card("Recovery key", soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: r.recovery_key }))); }, "primary")));
-  main.replaceChildren(live.node, card("Backup jobs", trouble, jobs), ...(s.server ? [card("Your storage", space, graph)] : []), pairing,
+  main.replaceChildren(live.node, card("Backup jobs", trouble, jobs), ...(s.server ? [card("Your storage", space, graph)] : []), pairing, ...copyCard,
     card("Add a job", ...form.node, el("div", { className: "row" }, button("Save job", async () => { await api("POST", "/client/jobs", form.value()); await clientPage(); }, "primary"))), card("History", runs), await tailnetCard("client", clientPage), await monitorCard());
   // Fetched after the page is up, because the server may be slow or away.
   if (s.server) api("GET", "/client/usage").then(u => graph.replaceChildren(usageChart("Space used", u, s.storage && s.storage.quota ? s.storage.total : 0, "Quota"))).catch(() => {});
@@ -576,6 +584,9 @@ async function start() {
   document.getElementById("role").textContent = state.role === "server" ? "Server" : "Client";
   document.getElementById("version").textContent = state.version ? "v" + state.version : "";
   out.hidden = !state.signed_in;
+  const other = document.getElementById("other");
+  other.hidden = !state.other_port;
+  if (state.other_port) { other.href = "https://" + location.hostname + ":" + state.other_port + "/"; other.textContent = "Go to the " + (state.role === "server" ? "client" : "server") + " page"; }
   out.onclick = async () => { await api("POST", "/logout").catch(() => {}); start(); };
   if (!state.signed_in) signIn(state); else if (state.role === "server") await serverPage(); else await clientPage();
 }
