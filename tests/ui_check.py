@@ -386,6 +386,7 @@ try:
             assert all("423" in x for x in problems[before:]), problems
             del problems[before:]
             assert s.locator(".tree").get_by_role("button", name="Docs", exact=True).count() == 0
+            expect(s.get_by_label("Files as they were on")).to_have_count(0)
             if again:
                 tab(s, "Explorer")
         # Files to look at, put straight into the newest readable backup and taken out again below.

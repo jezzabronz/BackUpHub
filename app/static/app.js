@@ -325,7 +325,7 @@ async function serverPage() {
     const src = "/server/sources/" + c.id, amount = id => { const p = c.parts.find(x => x.id === id); return p ? size(p.bytes) : ""; };
     return { id: c.id, name: c.name, note: c.used === null ? "" : size(c.used), kids: async () => [
       ...c.readable.map(b => ({ id: b.id, name: b.name, note: amount(b.id), src: src + "." + b.id, archives: ["tar"], more: () => browse(b.name + " from " + c.name, src + "." + b.id, serverPage, ["tar"]) })),
-      ...(c.encrypted ? [{ id: "encrypted", name: "Encrypted backups", owner: c.name, note: "Needs the recovery key", unlock: key => api("POST", src + "/unlock", { recovery_key: key }), kids: async () => byJob(src, await api("GET", src + "/snapshots"), () => openClient(c)) }] : [])] };
+      ...(c.encrypted ? [{ id: "encrypted", name: "Encrypted backups", owner: c.name, note: "Needs the recovery key", unlock: key => api("POST", src + "/unlock", { recovery_key: key }), kids: async () => byJob(src, await api("GET", src + "/snapshots"), () => openClient(c), c.readable.map(b => b.name)) }] : [])] };
   }), "Open a machine, then one of its backups");
   const tabs = tabbed([
     ["overview", "Overview", tiles, el("div", { className: "three" }, card("Space by client", shares), card("Whole backup disk over time", whole), card("Clients", health))],
@@ -642,7 +642,7 @@ function fileSystem(top, rootNote) {
       base += "/" + node.id;
       if (node.src) return { node, base, rest: "/" + parts.slice(i + 1).join("/") };
       if (node.unlock && unlocked !== base) return { locked: node, base };
-      try { kids = await node.kids(); } catch (e) { if (e.status === 423) return { locked: node, base }; throw e; }
+      try { kids = node.found ??= await node.kids(); } catch (e) { if (e.status === 423) return { locked: node, base }; throw e; }
     }
     return { kids, node, base };
   }
@@ -682,6 +682,7 @@ function fileSystem(top, rootNote) {
     lastPath = path;
     if (unlocked && !within(path, unlocked)) await lock();
     const at = await find(path), snaps = at.node && at.node.src ? await snapsOf(at.node) : [];
+    if (path !== lastPath) return;  // something else was opened while this was being looked up
     bar.hidden = !snaps.length; bar.replaceChildren();
     if (!snaps.length) return;
     const pick = field("Files as they were on", {}, "select");
@@ -719,10 +720,10 @@ function fileSystem(top, rootNote) {
   } };
 }
 // The snapshots of every encrypted job are kept together, so they are sorted into a folder for each job.
-function byJob(src, snaps, more) {
+function byJob(src, snaps, more, readable) {
   const jobs = new Map();
   for (const x of snaps) jobs.set(x.name, [...(jobs.get(x.name) || []), x]);
-  return [...jobs].map(([name, list]) => ({ id: encodeURIComponent(name || "unnamed"), name: name || "Unnamed", src, snaps: list, archives: ["zip", "tar"], more, note: list.length + (list.length === 1 ? " backup" : " backups") }));
+  return [...jobs].map(([name, list]) => ({ id: encodeURIComponent(name || "unnamed"), name: name || "Unnamed", src, snaps: list, archives: ["zip", "tar"], more, note: (readable.includes(name) ? "Left from before this job was readable, " : "") + list.length + (list.length === 1 ? " backup" : " backups") }));
 }
 
 async function browse(title, src, back, archives, extra, leave = "Back") {
@@ -907,7 +908,7 @@ async function clientPage() {
     : card("Pair with a server", pairCode.node, recovery.node, el("div", { className: "row" }, button("Pair", async () => { const r = await api("POST", "/client/pair", { code: pairCode.input.value, recovery_key: recovery.input.value }); await clientPage(); main.prepend(card("Recovery key", soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: r.recovery_key }))); }, "primary")));
   const disk = s.server && fileSystem(async () => [
     ...(await api("GET", "/client/readable")).map(b => { const src = "/client/sources/readable." + b.id; return { id: b.id, name: b.name, note: "Readable", src, archives: ["tar"], more: () => browse(b.name, src, clientPage, ["tar"]) }; }),
-    { id: "encrypted", name: "Encrypted backups", note: "From every encrypted job", kids: async () => byJob("/client/sources/remote", await api("GET", "/client/sources/remote/snapshots"), () => browse("the server", "/client/sources/remote", clientPage, ["zip", "tar"])) }], "This machine's backups on the server");
+    { id: "encrypted", name: "Encrypted backups", note: "From every encrypted job", kids: async () => byJob("/client/sources/remote", await api("GET", "/client/sources/remote/snapshots"), () => browse("the server", "/client/sources/remote", clientPage, ["zip", "tar"]), s.jobs.filter(j => j.kind === "readable").map(j => j.name)) }], "This machine's backups on the server");
   const tabs = tabbed([
     ["overview", "Overview", tiles, el("div", { className: "four" }, s.server && card("What uses the space", space, shares), s.server && card("Space used over time", graph), card("Recent days", month), card("How long the latest backup took", times))],
     ...(disk ? [["explorer", "Explorer", disk.node]] : []),
