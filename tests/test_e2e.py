@@ -365,6 +365,13 @@ class E2E(unittest.TestCase):
         self.assertEqual(httpx.head(f"{web}/{s['id']}/config", auth=auth, verify=False).status_code, 401)
         self.assertEqual(httpx.head(f"{web}/{s['id']}-compact/config", verify=False).status_code, 401)
 
+    def test_patterns_of_encrypted_jobs_stay_on_the_client(self):
+        self.pair()
+        for kind in ("encrypted", "compact"):
+            self.ok(self.c.post("/client/jobs", json={"name": kind, "kind": kind, "paths": ["/docs"], "excludes": [f"/docs/private-{kind}"]}))
+        client = self.client_on_server(lambda c: '"encrypted"' in (c["last_status"] or "") and "private-compact" in c["last_status"])
+        self.assertNotIn("private-encrypted", client["last_status"])
+
     def test_encrypted_only_refuses_compact(self):
         self.pair()
         job = {"name": "a", "kind": "compact", "paths": ["/docs"]}

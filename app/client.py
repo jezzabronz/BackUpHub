@@ -188,8 +188,9 @@ def build(data, require, port, web_cert_path):
         s = db.get("server")
         if not s:
             return
-        # The patterns are only for the server to suggest when someone there cleans up old backups.
-        more = {r["id"]: {"uid": r["uid"], "excludes": json.loads(r["excludes"])} for r in db.q("SELECT id, uid, excludes FROM jobs")}
+        # The patterns are only for the server to suggest when someone there cleans up old backups. Those of encrypted jobs
+        # stay here, because they can name files and folders that the server must not know about.
+        more = {r["id"]: {"uid": r["uid"], "excludes": [] if r["kind"] == "encrypted" else json.loads(r["excludes"])} for r in db.q("SELECT id, uid, kind, excludes FROM jobs")}
         try:
             with on_server() as c:
                 r = c.post("/api/agent/report", json={"jobs": [{**j, **more[j["id"]]} for j in all_jobs() if j["id"] in more]}, timeout=10)
