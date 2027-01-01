@@ -29,6 +29,7 @@ function field(label, props = {}, tag = "input") {
 }
 const card = (title, ...kids) => el("section", {}, el("h2", { textContent: title }), ...kids);
 const soft = t => el("div", { className: "soft", textContent: t });
+const brief = t => t ? new Date(t * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : "Never";
 const when = t => t ? new Date(t * 1000).toLocaleString() : "Never";
 function size(n) { let i = 0; n = n || 0; while (n >= 1024 && i < 5) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + " " + ["B", "KiB", "MiB", "GiB", "TiB", "PiB"][i]; }
 
@@ -52,42 +53,128 @@ function svg(tag, attrs, text) {
   if (text !== undefined) e.textContent = text;
   return e;
 }
+// Draws again whenever its width changes, so that lines and letters keep their size on every screen.
+function drawn(make) {
+  const box = el("div", { className: "drawing" });
+  let width = 480;
+  const draw = () => box.replaceChildren(make(width, parseFloat(getComputedStyle(document.documentElement).fontSize) / 16));
+  draw();
+  new ResizeObserver(([e]) => { const w = Math.round(e.contentRect.width); if (w && w !== width) { width = w; draw(); } }).observe(box);
+  return box;
+}
 // One line: space used over time, with the limit as a dashed line.
 function usageChart(title, points, limit, limitName) {
-  if (points.length < 2) return el("div", { className: "chart" }, el("h3", { textContent: title }), soft("The graph starts once there are a few hours of history."));
-  const W = 480, H = 200, L = 62, R = 12, T = 18, B = 24, t0 = points[0][0], t1 = points[points.length - 1][0];
-  const most = Math.max(...points.map(p => p[1]), limit || 0, 1), unit = 1024 ** Math.min(5, Math.floor(Math.log(most) / Math.log(1024)));
-  const rough = most / unit / 4, power = 10 ** Math.floor(Math.log10(rough)), step = [1, 2, 5, 10].map(n => n * power).find(n => n >= rough) * unit, top = Math.ceil(most / step) * step;
-  const x = t => L + (W - L - R) * (t - t0) / (t1 - t0), y = v => H - B - (H - T - B) * v / top;
-  const pic = svg("svg", { viewBox: `0 0 ${W} ${H}`, tabindex: 0, role: "img", "aria-label": title + ": " + size(points[points.length - 1][1]) + " used now" + (limit ? " of " + size(limit) : "") + ". Use the arrow keys to read earlier values." });
-  for (let v = 0; v <= top * 1.001; v += step) pic.append(svg("line", { class: "grid", x1: L, x2: W - R, y1: y(v), y2: y(v) }), svg("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end" }, v ? size(v).replace(".0 ", " ") : "0"));
-  const short = t => new Date(t * 1000).toLocaleString([], t1 - t0 < 2 * 86400 ? { weekday: "short", hour: "numeric" } : { day: "numeric", month: "short" });
-  pic.append(svg("text", { x: L, y: H - 6 }, short(t0)), svg("text", { x: W - R, y: H - 6, "text-anchor": "end" }, short(t1)));
-  const path = points.map((p, i) => (i ? "L" : "M") + x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join("");
-  pic.append(svg("path", { class: "area", d: path + `L${x(t1)} ${y(0)}L${L} ${y(0)}Z` }), svg("path", { class: "line", d: path }));
-  if (limit) pic.append(svg("line", { class: "limit", x1: L, x2: W - R, y1: y(limit), y2: y(limit) }), svg("text", { x: W - R, y: y(limit) - 5, "text-anchor": "end" }, limitName + " " + size(limit)));
-  const cross = svg("line", { class: "cross", y1: T, y2: H - B }), dot = svg("circle", { class: "dot", r: 5 }), reading = el("div", { className: "soft reading" });
-  pic.append(cross, dot);
-  let at = points.length - 1;
-  const show = i => {
-    at = Math.max(0, Math.min(points.length - 1, i));
-    const [t, v] = points[at];
-    cross.setAttribute("x1", x(t)); cross.setAttribute("x2", x(t)); dot.setAttribute("cx", x(t)); dot.setAttribute("cy", y(v));
-    reading.textContent = when(t) + ": " + size(v);
+  if (points.length < 2) return el("div", { className: "chart" }, title && el("h3", { textContent: title }), soft("The graph starts once there are a few hours of history."));
+  const reading = el("div", { className: "soft reading" }), last = points.length - 1, t0 = points[0][0], t1 = points[last][0];
+  let at = last;
+  const picture = (W, k) => {
+    const H = Math.round(Math.max(200 * k, Math.min(W * .34, 320 * k))), L = 66 * k, R = 12, T = 20 * k, B = 26 * k;
+    const most = Math.max(...points.map(p => p[1]), limit || 0, 1), unit = 1024 ** Math.min(5, Math.floor(Math.log(most) / Math.log(1024)));
+    const rough = most / unit / 4, power = 10 ** Math.floor(Math.log10(rough)), step = [1, 2, 5, 10].map(n => n * power).find(n => n >= rough) * unit, top = Math.ceil(most / step) * step;
+    const x = t => L + (W - L - R) * (t - t0) / (t1 - t0), y = v => H - B - (H - T - B) * v / top;
+    const pic = svg("svg", { viewBox: `0 0 ${W} ${H}`, tabindex: 0, role: "img", "aria-label": (title || "Space used") + ": " + size(points[last][1]) + " used now" + (limit ? " of " + size(limit) : "") + ". Use the arrow keys to read earlier values." });
+    for (let v = 0; v <= top * 1.001; v += step) pic.append(svg("line", { class: "grid", x1: L, x2: W - R, y1: y(v), y2: y(v) }), svg("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end" }, v ? size(v).replace(".0 ", " ") : "0"));
+    const short = t => new Date(t * 1000).toLocaleString([], t1 - t0 < 2 * 86400 ? { weekday: "short", hour: "numeric" } : { day: "numeric", month: "short" });
+    pic.append(svg("text", { x: L, y: H - 6 }, short(t0)), svg("text", { x: W - R, y: H - 6, "text-anchor": "end" }, short(t1)));
+    const path = points.map((p, i) => (i ? "L" : "M") + x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join("");
+    pic.append(svg("path", { class: "area", d: path + `L${x(t1)} ${y(0)}L${L} ${y(0)}Z` }), svg("path", { class: "line", d: path }));
+    if (limit) pic.append(svg("line", { class: "limit", x1: L, x2: W - R, y1: y(limit), y2: y(limit) }), svg("text", { x: W - R, y: y(limit) - 5, "text-anchor": "end" }, limitName + " " + size(limit)));
+    const cross = svg("line", { class: "cross", y1: T, y2: H - B }), dot = svg("circle", { class: "dot", r: 5 });
+    pic.append(cross, dot);
+    const show = i => {
+      at = Math.max(0, Math.min(last, i));
+      const [t, v] = points[at];
+      cross.setAttribute("x1", x(t)); cross.setAttribute("x2", x(t)); dot.setAttribute("cx", x(t)); dot.setAttribute("cy", y(v));
+      reading.textContent = when(t) + ": " + size(v);
+    };
+    show(at);
+    pic.onpointermove = pic.onpointerdown = e => {
+      const box = pic.getBoundingClientRect(), t = t0 + (t1 - t0) * ((e.clientX - box.left) * W / box.width - L) / (W - L - R);
+      let best = 0;
+      points.forEach((p, i) => { if (Math.abs(p[0] - t) < Math.abs(points[best][0] - t)) best = i; });
+      show(best);
+    };
+    pic.onpointerleave = () => show(last);
+    pic.onkeydown = e => { const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (d) { e.preventDefault(); show(at + d); } };
+    return pic;
   };
-  show(at);
-  pic.onpointermove = pic.onpointerdown = e => {
-    const box = pic.getBoundingClientRect(), t = t0 + (t1 - t0) * ((e.clientX - box.left) * W / box.width - L) / (W - L - R);
-    let best = 0;
-    points.forEach((p, i) => { if (Math.abs(p[0] - t) < Math.abs(points[best][0] - t)) best = i; });
-    show(best);
-  };
-  pic.onpointerleave = () => show(points.length - 1);
-  pic.onkeydown = e => { const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (d) { e.preventDefault(); show(at + d); } };
   const daily = new Map(points.map(p => [new Date(p[0] * 1000).toLocaleDateString(), p[1]]));
-  return el("div", { className: "chart" }, el("h3", { textContent: title }), pic, reading, el("details", {}, el("summary", { textContent: "Show as a table" }), el("div", { className: "scroll" },
+  return el("div", { className: "chart" }, title && el("h3", { textContent: title }), drawn(picture), reading, el("details", {}, el("summary", { textContent: "Show as a table" }), el("div", { className: "scroll" },
     el("table", {}, el("tr", {}, el("th", { textContent: "Day" }), el("th", { textContent: "Used at the end of it" })), [...daily].reverse().map(([d, v]) => el("tr", {}, el("td", { textContent: d }), el("td", { textContent: size(v) })))))));
 }
+// A ring with a list beside it. Each part keeps its colour while its place in the list stays the same.
+function shareChart(parts, empty) {
+  const total = parts.reduce((n, p) => n + p.bytes, 0);
+  if (!total) return soft(empty || "Nothing is stored yet.");
+  const plain = parts.filter(p => p.id !== "trash"), most = 6;
+  let shown = plain.map((p, i) => ({ ...p, slot: "s" + (i + 1) }));
+  if (shown.length > most) {  // the smallest ones share one grey part
+    const big = new Set([...shown].sort((a, b) => b.bytes - a.bytes).slice(0, most - 1)), rest = shown.filter(p => !big.has(p));
+    shown = [...shown.filter(p => big.has(p)).map((p, i) => ({ ...p, slot: "s" + (i + 1) })), { name: rest.length + " smaller ones", bytes: rest.reduce((n, p) => n + p.bytes, 0), slot: "s0" }];
+  }
+  shown.push(...parts.filter(p => p.id === "trash").map(p => ({ ...p, slot: "trash" })));
+  const share = p => { const n = 100 * p.bytes / total; return n > 0 && n < 1 ? "<1%" : Math.round(n) + "%"; };
+  const R = 80, r = 52, pic = svg("svg", { viewBox: "-88 -88 176 176", role: "img", "aria-label": "Space used: " + shown.map(p => p.name + " " + size(p.bytes) + ", " + share(p)).join("; ") });
+  const amount = svg("text", { class: "amount", y: 2, "text-anchor": "middle" }), label = svg("text", { class: "caption", y: 20, "text-anchor": "middle" });
+  const rows = [], arcs = [];
+  const point = on => {
+    const p = shown[on];
+    amount.textContent = size(p ? p.bytes : total); label.textContent = p ? share(p) : "in total";
+    [...arcs, ...rows].forEach(x => x && x.classList.toggle("dim", !!p && x.dataset.part !== String(on)));
+  };
+  let turn = 0;
+  shown.forEach((p, i) => {
+    const a = turn, b = turn += 2 * Math.PI * p.bytes / total, at = (ring, t) => (ring * Math.sin(t)).toFixed(3) + " " + (-ring * Math.cos(t)).toFixed(3), big = b - a > Math.PI ? 1 : 0;
+    if (p.bytes) {
+      const arc = b - a > 2 * Math.PI - 1e-6 ? svg("circle", { r: (R + r) / 2, class: "whole " + p.slot, "stroke-width": R - r }) : svg("path", { class: "slice " + p.slot, d: `M${at(R, a)}A${R} ${R} 0 ${big} 1 ${at(R, b)}L${at(r, b)}A${r} ${r} 0 ${big} 0 ${at(r, a)}Z` });
+      arc.dataset.part = i; arc.onpointerenter = arc.onpointerdown = () => point(i); arcs.push(arc);
+    }
+    const row = el("li", {}, el("span", { className: "swatch " + p.slot }), el("span", { className: "name", textContent: p.name }), el("span", { className: "number", textContent: size(p.bytes) }), el("span", { className: "number soft", textContent: share(p) }));
+    row.dataset.part = i; row.onpointerenter = row.onpointerdown = () => point(i); rows.push(row);
+  });
+  pic.append(...arcs, amount, label);
+  point(-1);
+  const all = el("div", { className: "share" }, pic, el("ul", {}, rows));
+  all.onpointerleave = () => point(-1);
+  return all;
+}
+// How long things took: one bar each, all from the same start.
+function bars(rows, text, empty) {
+  const most = Math.max(...rows.map(r => r.value), 0);
+  return rows.length ? el("div", { className: "bars" }, rows.map(r => { const bar = el("span", { className: "fill" }); bar.style.width = Math.max(.5, 100 * r.value / (most || 1)) + "%";
+    return [el("span", { className: "name", textContent: r.name }), el("span", { className: "track" }, bar), el("span", { className: "number", textContent: text(r.value) })]; })) : soft(empty);
+}
+// A square for each job and day, showing the worst result of that day.
+const RESULTS = { ok: ["\u2713", "All OK"], warning: ["!", "Some files skipped"], failed: ["\u2715", "Failed"] };
+function calendar(jobs, runs) {
+  const days = [...Array(14)].map((_, i) => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() - 13 + i); return d; }), found = new Map();
+  for (const r of runs) if (RESULTS[r.status]) { const k = r.job + " " + new Date(r.started * 1000).toDateString(), rank = ["ok", "warning", "failed"], old = found.get(k); found.set(k, { n: (old ? old.n : 0) + 1, status: old && rank.indexOf(old.status) > rank.indexOf(r.status) ? old.status : r.status }); }
+  return el("div", { className: "wide" }, el("table", { className: "days" }, el("tr", {}, el("th", { textContent: "Job" }), days.map(d => el("th", { textContent: d.getDate(), title: d.toLocaleDateString() }))),
+    jobs.map(j => el("tr", {}, el("th", { textContent: j.name }), days.map(d => {
+      const f = found.get(j.id + " " + d.toDateString()), says = d.toLocaleDateString() + ": " + (f ? RESULTS[f.status][1] + ", " + f.n + (f.n === 1 ? " backup" : " backups") : "No backup"), mark = el("span", { className: "mark " + (f ? f.status : "none"), title: says, textContent: f ? RESULTS[f.status][0] : "" });
+      mark.setAttribute("role", "img"); mark.setAttribute("aria-label", says);
+      return el("td", {}, mark);
+    })))), el("div", { className: "key soft" }, Object.entries(RESULTS).map(([k, [sign, text]]) => el("span", {}, el("span", { className: "mark " + k, textContent: sign }), text)), el("span", {}, el("span", { className: "mark none" }), "No backup")));
+}
+const tile = (label, value, note, cls = "") => el("div", { className: "tile" }, el("div", { className: "soft", textContent: label }), el("div", { className: "value " + cls, textContent: value }), el("div", { className: "soft", textContent: note || "" }));
+const spread = (...kids) => el("div", { className: "spread" }, ...kids);
+// The open tab is kept in the address, so Back, a reload and a bookmark all return to it.
+function tabbed(list) {
+  const bar = el("div", { className: "tabs", role: "tablist" }), panels = list.map(([id, , ...kids]) => el("div", { id: "panel-" + id, className: "panel", role: "tabpanel" }, ...kids));
+  const open = (at, focus) => list.forEach(([id], i) => {
+    const on = i === at; panels[i].hidden = !on; heads[i].setAttribute("aria-selected", on); heads[i].tabIndex = on ? 0 : -1;
+    if (on) { history.replaceState(null, "", "#" + id); if (focus) heads[i].focus(); heads[i].scrollIntoView({ block: "nearest", inline: "nearest" }); }
+  });
+  const heads = list.map(([id, text], i) => {
+    const b = el("button", { type: "button", id: "tab-" + id, textContent: text }); b.setAttribute("role", "tab"); b.setAttribute("aria-controls", "panel-" + id); panels[i].setAttribute("aria-labelledby", b.id);
+    b.onclick = () => { say(); open(i); };
+    b.onkeydown = e => { const to = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: list.length - 1 }[e.key]; if (to !== undefined) { e.preventDefault(); open((to + list.length) % list.length, true); } };
+    return b;
+  });
+  bar.append(...heads);
+  return { bar, panels, start: () => open(Math.max(0, list.findIndex(([id]) => "#" + id === location.hash))) };
+}
+const goTab = id => history.replaceState(null, "", "#" + id);
 
 function signIn(state) {
   const code = field("Setup code (shown in the container log)", { autocomplete: "off" });
@@ -104,11 +191,11 @@ const step = (title, ...kids) => el("li", {}, el("strong", { textContent: title 
 const para = t => el("p", { textContent: t });
 const code = t => el("code", { textContent: t });
 
-async function guidePage() {
-  clearInterval(timer);
-  const s = await api("GET", "/server"), id = s.clients.length ? s.clients[0].id : "CLIENT_ID";
-  main.replaceChildren(
-    card("Recovery guide", button("Back", serverPage),
+async function guidePage() { goTab("recovery"); await serverPage(); scrollTo(0, 0); }
+function guideCards(s) {
+  const id = s.clients.length ? s.clients[0].id : "CLIENT_ID";
+  return [
+    card("Recovery guide",
       para("Use this when the backed-up machine has died, or you need files and cannot reach it. Nothing here changes or deletes a backup."),
       el("h3", { textContent: "What you need" }),
       el("ul", {}, el("li", { textContent: "The recovery key. The client showed it when it was paired. It is not stored on this server, and without it nobody can open encrypted backups. Readable backups do not need it." }),
@@ -116,7 +203,7 @@ async function guidePage() {
       para("Do this now, while everything works: on the client, choose Show recovery key and save it in a password manager and on paper. Then open the backups here once to prove the key works.")),
     card("Choose how to recover",
       el("h3", { textContent: "A. Get a few files" }),
-      el("ol", {}, step("Open the backups.", para("On the server page, choose Browse and restore beside the lost machine and enter its recovery key. Readable backups have their own Browse button with the job's name, and need no key.")),
+      el("ol", {}, step("Open the backups.", para("On the server page, open Clients, choose Browse beside Encrypted backups of the lost machine, and enter its recovery key. Readable backups have a Browse button each, and need no key.")),
         step("Pick a backup date.", para("The newest is first. Choose an older one if files were damaged or deleted before the last backup.")),
         step("Download.", para("Click a file to download it as it is. Open a folder to download it as a ZIP, or as a TAR, which keeps Linux owners and permissions."))),
       el("h3", { textContent: "B. Restore to a disk or network share" }),
@@ -130,7 +217,7 @@ async function guidePage() {
         para("Linux owners and permissions need a Linux filesystem such as ext4 or Btrfs. FAT, exFAT and most network shares cannot keep them.")),
       el("h3", { textContent: "C. Move to a replacement machine" }),
       el("ol", {}, step("Install Linux, Docker and BackUpHub on the new machine.", para("Follow the client steps at github.com/jezzabronz/BackUpHub, open its web page and finish setup.")),
-        step("Make a code here.", para("On the server page, choose Replace this machine beside the old one. The old machine is cut off when the code is used.")),
+        step("Make a code here.", para("Under Clients, choose Replace this machine on the old one. The old machine is cut off when the code is used.")),
         step("Pair the new machine.", para("Paste the code and the recovery key into its web page.")),
         step("Restore.", para("On the new machine, choose Browse all backups. Restore to a folder first, check it, then move files into place. Do not copy old system folders such as /etc, /usr or /boot over a new installation.")),
         step("Bring containers back.", para("Move each app folder to its old location, then in each one run:"), code("docker compose up -d"), para("If an app will not start, check that file owners match the old ones. Databases may need restoring from a database dump.")),
@@ -145,8 +232,7 @@ async function guidePage() {
       para("Readable backups are normal folders inside readable in the storage folder: one per machine, then one per job, then one per date. Copy out what you need."),
       para("Encrypted backups are standard restic repositories. Install restic and use the recovery key as the password. There is one folder per client inside the storage folder. Everything is under /host in the backup:"),
       code("sudo restic -r /STORAGE_FOLDER/" + id + " snapshots\nsudo restic -r /STORAGE_FOLDER/" + id + " restore latest:/host --target /mnt/recovery"),
-      para("latest is the newest backup of any job. If there are several jobs, use an ID from the snapshots list.")));
-  scrollTo(0, 0);
+      para("latest is the newest backup of any job. If there are several jobs, use an ID from the snapshots list."))];
 }
 
 function unlockPage(c) {
@@ -190,7 +276,7 @@ async function serverPage() {
   const s = await api("GET", "/server"), out = el("div");
   const addr = field("Address clients use to reach this server", { value: s.address || "", placeholder: "192.168.1.20" });
   const name = field("Name for the new client", { placeholder: "HomeServer" });
-  const list = el("div"), graphs = el("div", { className: "charts" }), quota = quotaField(), only = onlyBox(false), sharing = soft("");
+  const list = el("div", { className: "spread clients" }), tiles = el("div", { className: "tiles" }), shares = el("div"), health = el("div"), graphs = spread(), whole = el("div"), quota = quotaField(), only = onlyBox(false), sharing = soft("");
   const quotaPage = c => {
     clearInterval(timer);
     const q = quotaField(c.quota), only = onlyBox(!!c.encrypted_only);
@@ -198,37 +284,56 @@ async function serverPage() {
       para("The client is warned at 90%. When the quota is full, its new backups stop and it is told why. Nothing is deleted."), ...q.node, only.node,
       el("div", { className: "row" }, button("Save", async () => { await api("PUT", "/server/clients/" + c.id + "/quota", { quota: q.value(), encrypted_only: only.input.checked }); await serverPage(); }, "primary"), button("Back", serverPage))));
   };
-  const draw = (d, u) => graphs.replaceChildren(usageChart("Whole backup disk", u.disk, d.disk_total, "Disk size"),
-    ...d.clients.filter(c => c.used !== null).map(c => usageChart(c.name, u.clients[c.id] || [], c.quota, "Quota")));
   const showCode = (r, text) => { out.replaceChildren(soft(text), code(r.code)); out.scrollIntoView({ block: "center" }); };
-  const fill = d => { const given = d.clients.filter(c => !c.revoked).reduce((n, c) => n + (c.quota || 0), 0);
+  const jobsOf = c => c.last_status ? JSON.parse(c.last_status) : [], worst = j => j.failing ? "failed" : j.overdue ? "warning" : j.status;
+  const result = j => el("span", { className: worst(j), textContent: j.name + ": " + j.status + (j.overdue ? ", overdue" : "") + (j.message ? ". " + j.message : "") });
+  // Every client has the same parts in the same places, whatever it has or lacks.
+  const clientCard = c => {
+    const jobs = jobsOf(c), sized = new Map(c.parts.map(p => [p.id, p])), named = new Map(c.readable.map(b => [b.name, b])), amount = id => sized.has(id) ? size(sized.get(id).bytes) : c.used === null ? "Measuring" : "";
+    const line = (name, last, space, action) => el("tr", {}, el("td", {}, name), el("td", {}, last), el("td", { className: "number", textContent: space }), el("td", { className: "act" }, action));
+    const open = b => { const x = button("Browse", () => browse(b.name + " from " + c.name, "/server/sources/" + c.id + "." + b.id, serverPage, ["tar"])); x.setAttribute("aria-label", "Browse " + b.name); return x; };
+    const rows = jobs.map(j => { const b = j.kind === "readable" && named.get(j.name); if (b) named.delete(j.name); return line(el("div", {}, result(j), j.kind === "encrypted" && soft("Encrypted")), brief(j.last_success), b ? amount(b.id) : "", b && open(b)); });
+    rows.push(...[...named.values()].map(b => line(b.name, "No longer a job", amount(b.id), open(b))));
+    if (c.encrypted) { const b = button("Browse", async () => { try { await openClient(c); } catch (e) { if (e.status !== 423) throw e; unlockPage(c); } }); b.setAttribute("aria-label", "Browse encrypted backups"); rows.push(line(el("div", {}, "Encrypted backups", soft("From every encrypted job")), "", amount("encrypted"), b)); }
+    return el("section", { className: "client" }, el("h2", { textContent: c.name }), soft((c.revoked ? "No longer connected. Its backups are still here." : "Last heard from: " + brief(c.last_seen)) + (c.encrypted_only ? ". Only encrypted backups accepted" : "")),
+      el("div", {}, c.used === null ? soft("Measuring the space it uses") : c.quota ? meter(c.used, c.quota) : soft(size(c.used) + " used, no quota")),
+      shareChart(c.parts, c.used === null ? "Measuring the space it uses" : ""),
+      rows.length ? el("div", { className: "wide" }, el("table", { className: "list" }, el("tr", {}, ["Backup", "Last good", "Space", ""].map((textContent, i) => el("th", { textContent, className: i === 2 ? "number" : "" }))), rows)) : soft("No backups yet."),
+      el("div", {}, c.undo && el("div", { className: "item" }, soft("It deleted old encrypted backups on " + when(c.undo) + ". They can be put back for " + s.undo_days + " days."), button("Put back deleted backups", async () => { if (confirm("Put back the encrypted backups that " + c.name + " deleted on " + when(c.undo) + "?")) { await api("POST", "/server/clients/" + c.id + "/undo"); fill(await api("GET", "/server")); } }))),
+      el("div", { className: "row manage" }, button("Quota and privacy", () => quotaPage(c)), button("Old backups", () => keepPage(c)),
+        button("Replace this machine", async () => showCode(await api("POST", "/server/clients/" + c.id + "/replace"), "Paste this into the new machine, with the recovery key for " + c.name + ". The old machine is cut off when the code is used. It works once and expires in an hour.")),
+        !c.revoked && button("Revoke", async () => { if (confirm("Cut off " + c.name + "? Its existing backups stay on the disk.")) { await api("DELETE", "/server/clients/" + c.id); fill(await api("GET", "/server")); } })));
+  };
+  let before = "";
+  const fill = d => {
+    const now = JSON.stringify(d); if (now === before) return; before = now;  // so nothing moves under the pointer
+    const given = d.clients.filter(c => !c.revoked).reduce((n, c) => n + (c.quota || 0), 0), jobs = d.clients.filter(c => !c.revoked).flatMap(jobsOf), bad = jobs.filter(j => ["failed", "warning"].includes(worst(j))).length, here = d.clients.filter(c => !c.revoked);
     sharing.textContent = given ? "Quotas add up to " + size(given) + (given > d.disk_total ? ", which is more than this disk holds." : ".") : "";
-    list.replaceChildren(...(d.clients.length ? d.clients.map(c => {
-    const st = c.last_status && JSON.parse(c.last_status);
-    return el("div", { className: "item" },
-      el("div", {}, el("strong", { textContent: c.name }), soft(c.revoked ? "No longer connected. Its backups are still here." : "Last heard from: " + when(c.last_seen)),
-        c.used === null ? soft("Measuring the space it uses") : c.quota ? meter(c.used, c.quota) : soft(size(c.used) + " used, no quota"),
-        !!c.encrypted_only && soft("Only encrypted backups accepted"), c.undo && soft("It deleted old encrypted backups on " + when(c.undo) + ". They can be put back for " + d.undo_days + " days."),
-        (st || []).map(j => el("div", { className: j.failing ? "failed" : j.overdue ? "warning" : j.status, textContent: j.name + ": " + j.status + (j.overdue ? ", overdue" : "") + (j.message ? ". " + j.message : "") }))),
-      el("div", { className: "row" }, c.encrypted && button("Browse and restore", async () => {
-        try { await openClient(c); } catch (e) { if (e.status !== 423) throw e; unlockPage(c); }
-      }), c.readable.map(b => button("Browse " + b.name, () => browse(b.name + " from " + c.name, "/server/sources/" + c.id + "." + b.id, serverPage, ["tar"]))), button("Replace this machine", async () => showCode(await api("POST", "/server/clients/" + c.id + "/replace"),
-        "Paste this into the new machine, with the recovery key for " + c.name + ". The old machine is cut off when the code is used. It works once and expires in an hour.")),
-      button("Quota and privacy", () => quotaPage(c)), c.undo && button("Put back deleted backups", async () => { if (confirm("Put back the encrypted backups that " + c.name + " deleted on " + when(c.undo) + "?")) { await api("POST", "/server/clients/" + c.id + "/undo"); fill(await api("GET", "/server")); } }), button("Old backups", () => keepPage(c)), !c.revoked && button("Revoke", async () => { if (confirm("Cut off " + c.name + "? Its existing backups stay on the disk.")) { await api("DELETE", "/server/clients/" + c.id); fill(await api("GET", "/server")); } })));
-  }) : [soft("No clients yet. Create a pairing code to add one.")])); };
+    tiles.replaceChildren(tile("Clients", String(here.length), here.length ? "Connected to this server" : "Add one under Clients"), tile("Backup jobs", !jobs.length ? "None yet" : bad ? bad + " of " + jobs.length + " need a look" : "All " + jobs.length + " OK", "", bad ? "warning" : ""),
+      tile("Backups use", size(d.clients.reduce((n, c) => n + (c.used || 0), 0)), "On this server"), tile("Free space", d.disk_total ? size(d.disk_free) : "Unknown", d.disk_total ? "Of " + size(d.disk_total) : ""));
+    shares.replaceChildren(shareChart(d.clients.map(c => ({ id: c.id, name: c.name, bytes: c.used || 0 }))));
+    health.replaceChildren(...(d.clients.length ? d.clients.map(c => el("div", { className: "item" }, el("div", {}, c.name, soft(c.revoked ? "No longer connected" : "Last heard from: " + brief(c.last_seen))),
+      (b => el("span", { className: b ? "warning" : c.revoked || !jobsOf(c).length ? "soft" : "ok", textContent: c.revoked ? "Cut off" : !jobsOf(c).length ? "No jobs yet" : b ? b + " of " + jobsOf(c).length + " need a look" : "All OK" }))(c.revoked ? 0 : jobsOf(c).filter(j => ["failed", "warning"].includes(worst(j))).length))) : [soft("No clients yet. Create a pairing code to add one.")]));
+    list.replaceChildren(...(d.clients.length ? d.clients.map(clientCard) : [card("Clients", soft("No clients yet. Create a pairing code to add one."))]));
+  };
   fill(s);
-  main.replaceChildren(
-    card("Machine died? Start here", soft("Steps to get files back from this server, or move to a new machine."), el("div", { className: "row" }, button("Open the recovery guide", guidePage))),
-    card("Clients", list),
-    card("Add a client", name.node, quota.node, only.node, soft("Old backups of a new client are deleted automatically, and deleted files after 6 months. Change this with Old backups, beside its name."), el("div", { className: "row" }, button("Create pairing code", async () => showCode(await api("POST", "/server/invites", { name: name.input.value.trim(), quota: quota.value(), encrypted_only: only.input.checked }),
-      "Paste this into the client. It works once and expires in an hour."), "primary")), out),
-    card("Storage", s.storage.problem && el("div", { className: "failed", textContent: s.storage.problem }), s.storage.chosen && soft("Kept in " + s.storage.name), s.storage.problem && state.guided && el("div", { className: "row" }, button("Choose a disk", async () => { const parts = await storageStep(); main.replaceChildren(card("Where should backups be kept?", ...parts.slice(0, -1), el("div", { className: "row" }, parts.at(-1), button("Back", serverPage)))); })),
-      s.disk_total > 0 && meter(s.disk_total - s.disk_free, s.disk_total), sharing, graphs,
-      s.address && el("div", { className: s.store_running ? "ok" : "failed", textContent: s.store_running ? "Ready for backups" : "Storage service is not running" }),
-      addr.node, el("div", { className: "row" }, button("Save address", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); await serverPage(); }))),
-    await tailnetCard("server", serverPage), await monitorCard(true), ...[roleCard(state)].filter(Boolean));
-  draw(s, await api("GET", "/server/usage"));
+  const tabs = tabbed([
+    ["overview", "Overview", tiles, el("div", { className: "three" }, card("Space by client", shares), card("Whole backup disk over time", whole), card("Clients", health))],
+    ["clients", "Clients", list, card("Add a client", name.node, quota.node, only.node, soft("Old backups of a new client are deleted automatically, and deleted files after 6 months. Change this with Old backups, on its card."), el("div", { className: "row" }, button("Create pairing code", async () => showCode(await api("POST", "/server/invites", { name: name.input.value.trim(), quota: quota.value(), encrypted_only: only.input.checked }),
+      "Paste this into the client. It works once and expires in an hour."), "primary")), out)],
+    ["storage", "Storage", card("Storage", s.storage.chosen && soft("Kept in " + s.storage.name),
+      s.disk_total > 0 && meter(s.disk_total - s.disk_free, s.disk_total), sharing,
+      addr.node, el("div", { className: "row" }, button("Save address", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); await serverPage(); }))), graphs],
+    ["recovery", "Recovery", ...guideCards(s)],
+    ["settings", "Settings", spread(await tailnetCard("server", serverPage), await monitorCard(true), roleCard(state))]]);
+  main.replaceChildren(tabs.bar,
+    s.storage.problem ? card("The backup disk needs attention", el("div", { className: "failed", textContent: s.storage.problem }), state.guided && el("div", { className: "row" }, button("Choose a disk", async () => { const parts = await storageStep(); main.replaceChildren(card("Where should backups be kept?", ...parts.slice(0, -1), el("div", { className: "row" }, parts.at(-1), button("Back", serverPage)))); }))) : "",
+    s.address ? el("div", { className: "ready " + (s.store_running ? "ok" : "failed"), textContent: s.store_running ? "Ready for backups" : "Storage service is not running" }) : el("div", { className: "ready warning", textContent: "Clients cannot connect until this server has an address. Set it under Storage." }), ...tabs.panels);
+  tabs.start();
   timer = setInterval(async () => { try { fill(await api("GET", "/server")); } catch (e) { say(e.message); } }, 10000);
+  const u = await api("GET", "/server/usage");
+  whole.replaceChildren(usageChart("", u.disk, s.disk_total, "Disk size"));
+  graphs.replaceChildren(...s.clients.filter(c => c.used !== null).map(c => card(c.name, usageChart("", u.clients[c.id] || [], c.quota, "Quota"))));
 }
 
 async function monitorCard(disk) {
@@ -561,52 +666,78 @@ function liveCard() {
 async function allBackups() {
   const kept = await api("GET", "/client/readable");
   clearInterval(timer);
-  main.replaceChildren(card("All backups on the server", el("div", { className: "item" }, el("div", {}, el("strong", { textContent: "Encrypted backups" }), soft("From every encrypted job")), button("Browse encrypted", () => browse("the server", "/client/sources/remote", allBackups, ["zip", "tar"]))),
-    kept.map(b => el("div", { className: "item" }, el("div", {}, el("strong", { textContent: b.name }), soft("Readable")), button("Browse " + b.name, () => browse(b.name, "/client/sources/readable." + b.id, allBackups, ["tar"])))),
+  const line = (name, about, text, go) => { const b = button("Browse", go); b.setAttribute("aria-label", text); return el("tr", {}, el("td", {}, name), el("td", { className: "soft", textContent: about }), el("td", { className: "act" }, b)); };
+  main.replaceChildren(card("All backups on the server", el("table", { className: "list" }, line("Encrypted backups", "From every encrypted job", "Browse encrypted", () => browse("the server", "/client/sources/remote", allBackups, ["zip", "tar"])),
+    kept.map(b => line(b.name, "Readable", "Browse " + b.name, () => browse(b.name, "/client/sources/readable." + b.id, allBackups, ["tar"])))),
     el("div", { className: "row" }, button("Back", clientPage))));
+}
+
+async function addPage() {
+  const s = await api("GET", "/client"), form = jobForm({ name: "", kind: "encrypted", paths: [], excludes: [], schedule: OFF }, s.clock, s.encrypted_only);
+  clearInterval(timer); goTab("jobs");
+  main.replaceChildren(card("Add a job", ...form.node, el("div", { className: "row" }, button("Save job", async () => { await api("POST", "/client/jobs", form.value()); await clientPage(); }, "primary"), button("Back", clientPage))));
+  scrollTo(0, 0);
 }
 
 async function clientPage() {
   clearInterval(timer);
-  const s = await api("GET", "/client"), keyOut = el("div"), jobs = el("div"), runs = el("div");
+  const s = await api("GET", "/client"), keyOut = el("div"), jobs = el("div"), runs = el("div"), tiles = el("div", { className: "tiles" }), month = el("div"), times = el("div");
   const showKey = k => keyOut.replaceChildren(soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: k }));
-  const names = {}, trouble = el("div"), space = el("div"), graph = el("div"), live = liveCard();
-  let running = null;
+  const trouble = el("div", { className: "trouble" }), space = el("div"), graph = el("div"), shares = el("div"), live = liveCard();
+  let running = null, before = "", latest;
+  // Asked for after the page is up, because the server may be slow or away.
+  const measure = async () => {
+    const [u, parts] = await Promise.all([api("GET", "/client/usage"), api("GET", "/client/parts")]);
+    graph.replaceChildren(usageChart("", u, latest.storage && latest.storage.quota ? latest.storage.total : 0, "Quota"));
+    shares.replaceChildren(shareChart(parts, "No sizes yet. They appear after the first backup, if the server is connected and up to date."));
+  };
   const watch = async () => {
     const r = (await api("GET", "/client/progress")).running, changed = running !== (r && r.id);
     running = r && r.id;
     live.show(r);
-    if (changed) fill(await api("GET", "/client"));
+    if (changed) { fill(await api("GET", "/client")); if (!r && s.server) setTimeout(() => measure().catch(() => {}), 4000); }
   };
   const fill = d => {
+    latest = d;
+    const now = JSON.stringify({ ...d, clock: 0 }); if (now === before) return; before = now;  // so nothing moves under the pointer
     trouble.replaceChildren(...d.problems.map(p => el("div", { className: "failed", textContent: p })));
-    const q = d.storage && d.storage.quota;
+    const q = d.storage && d.storage.quota, names = Object.fromEntries(d.jobs.map(j => [j.id, j.name]));
     space.replaceChildren(...[q ? meter(d.storage.used, d.storage.total) : d.used !== null && soft(size(d.used) + " used on the server"), q && d.storage.free < d.storage.total - d.storage.used && el("div", { className: "warning", textContent: "The server's disk itself has only " + size(d.storage.free) + " free" })].filter(Boolean));
-    d.jobs.forEach(j => names[j.id] = j.name);
-    const last = {}; d.runs.forEach(r => last[r.job] ??= r);
+    const last = {}, took = {}; d.runs.forEach(r => last[r.job] ??= r);
+    d.recent.forEach(r => { if (r.finished && r.status !== "failed") took[r.job] ??= r.finished - r.started; });
+    const done = d.jobs.map(j => last[j.id]).filter(Boolean), bad = done.filter(r => ["failed", "warning"].includes(r.status)).length, newest = Math.max(0, ...d.recent.filter(r => ["ok", "warning"].includes(r.status)).map(r => r.finished)), next = d.jobs.filter(j => j.next).sort((a, b) => a.next - b.next)[0];
+    tiles.replaceChildren(tile("Backup jobs", !d.jobs.length ? "None yet" : !done.length ? "Not run yet" : bad ? bad + " of " + d.jobs.length + " need a look" : "All OK", d.jobs.length + (d.jobs.length === 1 ? " job" : " jobs"), done.some(r => r.status === "failed") ? "failed" : bad ? "warning" : ""),
+      tile("Last good backup", newest ? duration(Date.now() / 1000 - newest) + " ago" : "None yet", newest ? brief(newest) : ""), tile("Next backup", next ? brief(next.next) : "Not planned", next ? next.name : ""),
+      tile("Space used", d.used === null ? "Unknown" : size(d.used), q ? "Of a quota of " + size(d.storage.total) : "On the server"));
+    month.replaceChildren(d.jobs.length ? calendar(d.jobs, d.recent) : soft("No backup jobs yet."));
+    times.replaceChildren(bars(d.jobs.filter(j => took[j.id] !== undefined).map(j => ({ name: j.name, value: took[j.id] })), duration, "Nothing has run in the last two weeks."));
     jobs.replaceChildren(...(d.jobs.length ? d.jobs.map(j => {
       const r = last[j.id];
-      return el("div", { className: "item" }, el("div", {}, el("strong", { textContent: j.name }), soft((j.kind === "readable" ? "Readable, on the server: " : j.kind === "copies" ? "Newest backup of every job on this server" : j.kind === "encrypted" ? "Encrypted, on the server: " : "No longer supported: ") + j.paths.join(", ")), soft(describe(j.schedule) + (j.next ? ". Next: " + when(j.next) : "")),
-        r ? el("div", { className: r.status, textContent: r.status === "running" ? "Running" : "Last run " + r.status + ", " + when(r.finished) }) : soft("Never run")),
-        el("div", { className: "row" }, button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Edit", () => editPage(j, d.clock, d.encrypted_only)), button("Browse and restore", () => j.kind === "copies" ? allBackups() : browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "encrypted" ? ["zip", "tar"] : ["tar"]))));
-    }) : [soft("No backup jobs yet. Add one below.")]));
-    runs.replaceChildren(...(d.runs.length ? d.runs.slice(0, 15).map(r => el("div", { className: "item" }, el("div", {}, names[r.job] || "Job " + r.job, soft(when(r.started)), r.message && soft(r.message)), el("span", { className: r.status, textContent: r.status }))) : [soft("Nothing has run yet.")]));
+      return el("div", { className: "job" }, el("div", {}, el("strong", { textContent: j.name }), soft((j.kind === "readable" ? "Readable, on the server: " : j.kind === "copies" ? "Newest backup of every job on this server" : j.kind === "encrypted" ? "Encrypted, on the server: " : "No longer supported: ") + j.paths.join(", "))),
+        el("div", {}, describe(j.schedule), soft(j.next ? "Next: " + brief(j.next) : "")),
+        r ? el("div", { className: r.status, textContent: r.status === "running" ? "Running" : "Last run " + r.status + ", " + brief(r.finished) }) : soft("Never run"),
+        el("div", { className: "row" }, button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Browse and restore", () => j.kind === "copies" ? allBackups() : browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "encrypted" ? ["zip", "tar"] : ["tar"])), button("Edit", () => editPage(j, d.clock, d.encrypted_only))));
+    }) : [soft("No backup jobs yet. Choose Add a job to make one.")]));
+    runs.replaceChildren(d.runs.length ? el("table", { className: "list" }, el("tr", {}, ["Job", "Started", "Took", "Result"].map(textContent => el("th", { textContent }))), d.runs.map(r => el("tr", {}, el("td", {}, names[r.job] || "Job " + r.job, r.message && soft(r.message)), el("td", { textContent: brief(r.started) }), el("td", { textContent: r.finished ? duration(r.finished - r.started) : "" }), el("td", { className: r.status, textContent: r.status })))) : soft("Nothing has run yet."));
   };
   fill(s);
   await watch();
-  const pairCode = field("Pairing code from the server", { rows: 3 }, "textarea");
-  const recovery = field("Recovery key (only when replacing a lost machine)", { type: "password", autocomplete: "off" }), form = jobForm({ name: "", kind: "encrypted", paths: [], excludes: [], schedule: OFF }, s.clock, s.encrypted_only);
+  const pairCode = field("Pairing code from the server", { rows: 3 }, "textarea"), recovery = field("Recovery key (only when replacing a lost machine)", { type: "password", autocomplete: "off" });
   const copying = jobForm({ name: "Copy of this server's backups", kind: "copies", schedule: { ...OFF, freq: "daily", time: "04:00" } }, s.clock);
-  const copyCard = s.has_server && s.server && !s.jobs.some(j => j.kind === "copies") ? [card("Copy this server's backups to the other server",
+  const copyCard = s.has_server && s.server && !s.jobs.some(j => j.kind === "copies") ? card("Copy this server's backups to the other server",
     soft("Sends the newest backup of every job that other machines keep here. The other server keeps its own dated history of them. Readable backups can be read there too. Encrypted ones stay encrypted."), ...copying.node,
-    el("div", { className: "row" }, button("Save copy job", async () => { await api("POST", "/client/jobs", copying.value()); await clientPage(); }, "primary")))] : [];
+    el("div", { className: "row" }, button("Save copy job", async () => { await api("POST", "/client/jobs", copying.value()); await clientPage(); }, "primary"))) : null;
   const pairing = s.server
-    ? card("Server", el("div", { className: "ok", textContent: "Paired with " + s.server.host + (s.server.via === "tailscale" ? ", through Tailscale" : "") }), el("div", { className: "row" }, button("Browse all backups", allBackups), button("Show recovery key", async () => showKey((await api("GET", "/client/recovery-key")).recovery_key))), keyOut)
+    ? card("Server", el("div", { className: "ok", textContent: "Paired with " + s.server.host + (s.server.via === "tailscale" ? ", through Tailscale" : "") }), el("div", { className: "row" }, button("Show recovery key", async () => showKey((await api("GET", "/client/recovery-key")).recovery_key))), keyOut)
     : card("Pair with a server", pairCode.node, recovery.node, el("div", { className: "row" }, button("Pair", async () => { const r = await api("POST", "/client/pair", { code: pairCode.input.value, recovery_key: recovery.input.value }); await clientPage(); main.prepend(card("Recovery key", soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: r.recovery_key }))); }, "primary")));
-  main.replaceChildren(live.node, card("Backup jobs", trouble, jobs), ...(s.server ? [card("Your storage", space, graph)] : []), pairing, ...copyCard,
-    Object.assign(card("Add a job", ...form.node, el("div", { className: "row" }, button("Save job", async () => { await api("POST", "/client/jobs", form.value()); await clientPage(); }, "primary"))), { id: "add-job" }), ...(s.server && s.jobs.some(j => j.kind === "encrypted") ? [oldCard(s)] : []), card("History", runs), await tailnetCard("client", clientPage), await monitorCard(), ...[roleCard(state)].filter(Boolean));
-  // Fetched after the page is up, because the server may be slow or away.
-  if (s.server) api("GET", "/client/usage").then(u => graph.replaceChildren(usageChart("Space used", u, s.storage && s.storage.quota ? s.storage.total : 0, "Quota"))).catch(() => {});
+  const tabs = tabbed([
+    ["overview", "Overview", tiles, el("div", { className: "four" }, s.server && card("What uses the space", space, shares), s.server && card("Space used over time", graph), card("Recent days", month), card("How long the latest backup took", times))],
+    ["jobs", "Jobs", card("Backup jobs", el("div", { className: "row top" }, button("Add a job", addPage, "primary"), s.server && button("Browse all backups", allBackups)), jobs), spread(s.server && s.jobs.some(j => j.kind === "encrypted") && oldCard(s), copyCard)],
+    ["history", "History", card("History", el("div", { className: "wide" }, runs))],
+    ["settings", "Settings", spread(s.server && pairing, await tailnetCard("client", clientPage), await monitorCard(), roleCard(state))]]);
+  main.replaceChildren(tabs.bar, trouble, live.node, s.server ? "" : pairing, ...tabs.panels);
+  tabs.start();
+  if (s.server) measure().catch(() => {});
   let tick = 0, waiting = false;
   timer = setInterval(async () => {
     if (waiting) return;  // a slow answer must not pile up more questions
@@ -682,7 +813,7 @@ async function clientSetup(s, at = 1) {
   }
 }
 function keyStep(key) {
-  const saved = el("input", { type: "checkbox" }), next = button("Continue", async () => { later = true; await start(); document.getElementById("add-job")?.scrollIntoView(); }, "primary");
+  const saved = el("input", { type: "checkbox" }), next = button("Continue", async () => { later = true; await start(); await addPage(); }, "primary");
   next.disabled = true;
   saved.onchange = () => { next.disabled = !saved.checked; };
   main.replaceChildren(card("Save your recovery key", soft("Step 4 of 4"), para("If this machine is lost, this key is the only way to open its encrypted backups. Nobody can recover it for you, not even whoever runs the server. Keep it in a password manager and on paper."), code(key),

@@ -38,14 +38,24 @@ try:
             pg.get_by_label("Choose a password").fill(PW)
             pg.get_by_role("button", name="Finish setup").click()
             return pg
+        def tab(pg, name):
+            t = pg.get_by_role("tab", name=name, exact=True)
+            t.click()
+            expect(t).to_have_attribute("aria-selected", "true")
+            expect(pg.get_by_role("tabpanel")).to_have_count(1)
+        def new_job(pg):
+            tab(pg, "Jobs")
+            pg.get_by_role("button", name="Add a job").click()
         def add(pg, folder):
             """Chooses a folder to back up: open it, then add it."""
             pg.locator(".pane").get_by_role("button", name=folder + ", folder").click()
             pg.get_by_role("button", name="Add this folder").click()
         s, c = page(9443, "server"), page(9444, "client")
+        tab(s, "Storage")
         s.get_by_label("Address clients use").fill("127.0.0.1")
         s.get_by_role("button", name="Save address").click()
         expect(s.get_by_text("Ready for backups")).to_be_visible()
+        tab(s, "Clients")
         s.get_by_label("Name for the new client").fill("HomeServer")
         s.get_by_label("Quota in GiB").fill("5")
         s.get_by_role("button", name="Create pairing code").click()
@@ -57,6 +67,7 @@ try:
         for pg in (s, c):
             expect(pg.locator("#version")).to_have_text(re.compile(r"^v\d+\.\d+\.\d+$"))
             assert pg.get_by_role("link", name="GitHub").get_attribute("href") == "https://github.com/jezzabronz/BackUpHub"
+        new_job(c)
         c.get_by_label("Name", exact=True).fill("Docs")
         c.get_by_label("Schedule").select_option("weekly")
         c.get_by_label("Sunday").check()
@@ -87,6 +98,8 @@ try:
             for _ in range(36):
                 f.write(os.urandom(25_000_000))
         c.reload()
+        expect(c.get_by_role("tab", name="Jobs")).to_have_attribute("aria-selected", "true")  # a reload stays on the same tab
+        new_job(c)
         c.get_by_label("Name", exact=True).fill("Videos")
         add(c, "videos")
         c.get_by_role("button", name="Save job").click()
@@ -126,6 +139,7 @@ try:
             pg.get_by_role("button", name="Start restore").click()
             expect(pg.get_by_text(re.compile(rf"^Finished\..*mnt/{folder}$"))).to_be_visible(timeout=20000)
             assert [f for _, _, fs in os.walk(f"{t}/targets/mnt/{folder}") for f in fs] == [EVIL]
+        new_job(c)
         c.get_by_label("Name", exact=True).fill("Notes")
         c.get_by_label("Storage", exact=True).select_option("readable")
         add(c, "docs")
@@ -220,6 +234,7 @@ try:
         c.get_by_role("button", name="Start restore").click()
         expect(c.get_by_text(re.compile(r"^Finished\..*mnt/older$"))).to_be_visible(timeout=20000)
         assert [open(os.path.join(d, f)).read() for d, _, fs in os.walk(f"{t}/targets/mnt/older") for f in fs] == ["first"]
+        tab(s, "Clients")
         expect(s.get_by_text("Docs: ok")).to_be_visible(timeout=15000)
         # Quotas and graphs, with a made-up fortnight of history.
         now, G = int(time.time() // 3600), 1 << 30
@@ -228,20 +243,42 @@ try:
             db.executemany("INSERT OR REPLACE INTO history VALUES(?,?,?)", [(who, now - h, int(n * G)) for h in range(1, 336) for who, n in ((cid, 4.2 - h // 24 * .25), ("", 200 - h / 24))])
         c.reload()
         for pg, tag in ((s, "server"), (c, "client")):
+            tab(pg, "Settings")
             remote = pg.locator("section", has=pg.get_by_role("heading", name="Remote access"))
             remote.get_by_text("How to get a key").click()
             expect(remote.get_by_text(f"choose tag:backuphub-{tag}")).to_be_visible()
             expect(remote.get_by_role("button", name="Connect to Tailscale")).to_be_visible()
             remote.screenshot(path=f"{SHOTS}/remote-{tag}.png")
-        mine = c.locator("section", has=c.get_by_role("heading", name="Your storage"))
-        expect(mine.get_by_text("of 5.0 GiB used")).to_be_visible(timeout=15000)
+        tab(c, "Overview")
+        ring = c.locator("section", has=c.get_by_role("heading", name="What uses the space"))
+        expect(ring.get_by_text("of 5.0 GiB used")).to_be_visible(timeout=15000)
+        expect(ring.locator(".share li .name")).to_have_text(["Encrypted backups", "Notes", "Trash can"])
+        ring.locator(".share li").nth(1).hover()
+        expect(ring.locator(".share li.dim")).to_have_count(2)
+        expect(c.locator(".bars .fill")).to_have_count(2)
+        expect(c.get_by_role("img", name=re.compile("All OK, [1-9]"))).to_have_count(2)
+        for width in (390, 1100, 2560):
+            c.set_viewport_size({"width": width, "height": 900})
+            assert c.evaluate("document.documentElement.scrollWidth") <= width, f"scrolls sideways at {width}"
+            c.screenshot(path=f"{SHOTS}/overview-{width}.png", full_page=True)
+        c.set_viewport_size({"width": 1100, "height": 900})
+        c.get_by_role("tab", name="Overview").press("ArrowRight")
+        expect(c.get_by_role("tab", name="Jobs")).to_be_focused()
+        tab(c, "History")
+        expect(c.get_by_role("cell", name="Notes").first).to_be_visible()
+        tab(c, "Overview")
+        mine = c.locator("section", has=c.get_by_role("heading", name="Space used over time"))
         expect(mine.locator("svg")).to_have_count(1)
         mine.locator("svg").hover(position={"x": 300, "y": 80})
         mine.screenshot(path=f"{SHOTS}/quota-client.png")
         mine.get_by_text("Show as a table").click()
         expect(mine.get_by_role("row").nth(10)).to_be_visible()
         s.reload()
-        expect(s.locator(".charts svg")).to_have_count(2)
+        tab(s, "Overview")
+        expect(s.locator("#panel-overview svg")).to_have_count(2)
+        tab(s, "Storage")
+        expect(s.locator("#panel-storage svg")).to_have_count(1)
+        tab(s, "Clients")
         s.screenshot(path=f"{SHOTS}/server.png", full_page=True)
         s.emulate_media(color_scheme="dark")
         s.screenshot(path=f"{SHOTS}/server-dark.png", full_page=True)
@@ -263,12 +300,12 @@ try:
         assert c.evaluate("document.documentElement.scrollWidth") <= 390, "page scrolls sideways on a phone"
         c.close()
         procs[1].kill()
-        s.get_by_role("button", name="Open the recovery guide").click()
+        tab(s, "Recovery")
         expect(s.get_by_role("heading", name="Choose how to recover")).to_be_visible()
         s.screenshot(path=f"{SHOTS}/guide.png", full_page=True)
-        s.get_by_role("button", name="Back", exact=True).click()
+        tab(s, "Clients")
         before = len(problems)
-        s.get_by_role("button", name="Browse and restore").click()
+        s.get_by_role("button", name="Browse encrypted backups").click()
         s.get_by_label("Recovery key for HomeServer").fill(key)
         assert all("423" in x for x in problems[before:]), problems
         del problems[before:]
@@ -292,7 +329,7 @@ try:
         s.get_by_role("button", name="Delete these").first.click()
         expect(s.get_by_role("button", name="Delete these")).to_have_count(rows - 1, timeout=15000)
         s.get_by_role("button", name="Back", exact=True).click()
-        s.get_by_role("button", name="Browse and restore").click()
+        s.get_by_role("button", name="Browse encrypted backups").click()
         # Readable backups need no key.
         s.get_by_role("button", name="Lock", exact=True).click()
         s.get_by_role("button", name="Browse Notes").click()
@@ -332,11 +369,12 @@ try:
         two.get_by_label("I have saved it").check()
         two.get_by_role("button", name="Continue").click()
         for _ in range(20):  # the client hears about the rule when it next checks in
+            expect(two.get_by_role("button", name="Save job")).to_be_visible()
             if two.get_by_label("Storage", exact=True).locator("option").count() == 1:
                 break
             two.wait_for_timeout(500)
             two.reload()
-            expect(two.get_by_role("button", name="Save job")).to_be_visible()
+            new_job(two)
         assert two.get_by_label("Storage", exact=True).locator("option").all_inner_texts() == ["Encrypted, on the server"]
         two.get_by_label("Name", exact=True).fill("Mine")
         add(two, "docs")
@@ -346,8 +384,10 @@ try:
         two.get_by_role("button", name="Show what would be deleted").click()
         expect(two.get_by_text("0 of 1 encrypted backups")).to_be_visible(timeout=15000)
         two.screenshot(path=f"{SHOTS}/client-friend.png", full_page=True)
+        tab(two, "Settings")
         two.get_by_role("button", name="Add the server").click()
         expect(two.get_by_role("link", name="Go to the server page")).to_have_attribute("href", "https://127.0.0.1:9491/", timeout=25000)
+        tab(two, "Jobs")
         expect(two.locator("strong", has_text="Mine")).to_be_visible()
         # The page asks while the machine starts again, so those requests may fail. Nothing else may.
         assert all("Failed to load resource" in x for x in problems[before:]), problems[before:]
@@ -366,12 +406,14 @@ try:
         expect(mine.get_by_role("link", name="Go to the server page")).to_have_attribute("href", "https://127.0.0.1:9470/")
         s.set_viewport_size({"width": 1100, "height": 900})
         s.goto("https://127.0.0.1:9443/")
+        tab(s, "Clients")
         s.get_by_label("Name for the new client").fill("Partner")
         s.get_by_role("button", name="Create pairing code").click()
         mine.get_by_label("Pairing code").fill(s.locator("section", has=s.get_by_role("heading", name="Add a client")).locator("code").inner_text())
         mine.get_by_role("button", name="Pair", exact=True).click()
         expect(mine.get_by_role("heading", name="Recovery key")).to_be_visible(timeout=20000)
         mine.screenshot(path=f"{SHOTS}/both.png", full_page=True)
+        tab(mine, "Jobs")
         mine.get_by_role("button", name="Save copy job").click()
         expect(mine.get_by_text("Newest backup of every job on this server")).to_be_visible()
         expect(mine.get_by_role("button", name="Save copy job")).to_have_count(0)

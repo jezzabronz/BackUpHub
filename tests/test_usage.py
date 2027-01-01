@@ -34,6 +34,16 @@ class Usage(unittest.TestCase):
         add("unmeasured", 100 * G, 0, None)
         self.assertEqual(self.u.cut_off(), {"rogue"})
 
+    def test_parts(self):
+        self.u.readable_jobs = lambda cid: [("aa", "Photos", ""), ("bb", "Not measured", "")]
+        self.db.q("INSERT INTO clients(id) VALUES('c')")
+        self.assertEqual(self.u.parts("c"), [])
+        self.db.q("UPDATE clients SET encrypted_bytes=5")
+        for snapshot, size in (("one", 10), ("two", 3), (usage.TRASH, 2)):
+            self.db.q("INSERT INTO sizes VALUES('c','aa',?,?)", snapshot, size)
+        self.assertEqual([(p["name"], p["bytes"], p["backups"]) for p in self.u.parts("c")], [("Encrypted backups", 5, None), ("Photos", 13, 2), ("Trash can", 2, None)])
+        self.assertEqual(sum(p["bytes"] for p in self.u.parts("c")), self.u.used("c"))
+
     def test_history_is_thinned(self):
         now = int(time.time() // 3600)
         with self.db.c:

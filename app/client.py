@@ -347,7 +347,8 @@ def build(data, require, port, web_cert_path):
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
-                         for r in db.q("SELECT * FROM runs ORDER BY id DESC LIMIT 50")]}
+                         for r in db.q("SELECT * FROM runs ORDER BY id DESC LIMIT 50")],
+                "recent": db.q("SELECT job, started, finished, status FROM runs WHERE started>? ORDER BY id DESC LIMIT 1500", time.time() - 14 * 86400)}
 
     thinning = []
 
@@ -384,12 +385,21 @@ def build(data, require, port, web_cert_path):
 
     @ui.get("/client/usage")
     def usage_history():
-        """This machine's own use of the server over time. Empty if the server is away or too old to say."""
+        """This machine's own use of the server over time."""
+        return ask_server("/api/agent/usage")
+
+    @ui.get("/client/parts")
+    def usage_parts():
+        """What that space goes to, job by job."""
+        return ask_server("/api/agent/parts")
+
+    def ask_server(path):
+        """A list from the server. Empty if the server is away or too old to have it."""
         if not db.get("server"):
             return []
         try:
             with on_server() as c:
-                r = c.get("/api/agent/usage", timeout=10)
+                r = c.get(path, timeout=10)
             return r.json() if r.status_code == 200 else []
         except (OSError, ValueError, httpx.HTTPError):
             return []

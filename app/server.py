@@ -294,7 +294,7 @@ def build(data, require, port, web_cert):
         d = monitor.disk(storage, 100)
         return {"address": db.get("address"), "store_running": store.running(), "disk_total": d["total"], "disk_free": d["free"],
                 "storage": {"chosen": bool(place.saved), "name": place.shown(storage) if place.saved else None, "problem": place.problem()}, "undo_days": thin.SAFE_DAYS,
-                "clients": [{**c, "undo": thin.safety_copy(storage, c["id"])[1], "used": space.used(c["id"]), "encrypted": os.path.isfile(os.path.join(storage, c["id"], "config")),
+                "clients": [{**c, "undo": thin.safety_copy(storage, c["id"])[1], "used": space.used(c["id"]), "parts": space.parts(c["id"]), "encrypted": os.path.isfile(os.path.join(storage, c["id"], "config")),
                              "readable": [{"id": i, "name": n} for i, n, _ in readable_jobs(c["id"])]}
                             for c in db.q("SELECT id,name,created,last_seen,last_status,revoked,quota,encrypted_only FROM clients ORDER BY name")]}
 
@@ -534,6 +534,10 @@ def build(data, require, port, web_cert):
     @public.get("/usage")
     def own_usage(request: Request):
         return space.history(agent(request)["id"])
+
+    @public.get("/parts")
+    def own_parts(request: Request):
+        return space.parts(agent(request)["id"])
 
     @public.get("/thin")
     def thinning(request: Request):
