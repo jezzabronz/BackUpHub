@@ -62,7 +62,16 @@ actions:
             data:
               tag: "backuphub_{{ problem }}"
               notification_icon: mdi:cloud-alert
-              color: "#ff9900"
+              color: "#ff0000"
+              # Android: deliver at once, and pop up with sound and vibration
+              ttl: 0
+              priority: high
+              channel: Backup problems
+              importance: high
+              vibrationPattern: 100, 500, 200, 500, 200, 500
+              # iPhone: show even in a Focus that allows time-sensitive notifications
+              push:
+                interruption-level: time-sensitive
       - alias: Fixed
         conditions:
           - condition: template
