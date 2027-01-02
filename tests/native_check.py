@@ -47,7 +47,8 @@ def ok(r):
 
 def login(c, data):
     with open(os.path.join(data, "setup-code")) as f:
-        ok(c.post("/setup", json={"code": f.read(), "password": PW}))
+        code = f.read()  # Windows cannot delete a file that is still open
+    ok(c.post("/setup", json={"code": code, "password": PW}))
 
 
 def until(ask, done, seconds=90):
