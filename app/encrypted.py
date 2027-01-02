@@ -45,7 +45,7 @@ class Restic:
     def _run(self, *args, timeout=None):
         try:
             p = subprocess.run([*self.base, *args], env=self.env, capture_output=True,
-                               text=True, timeout=timeout)
+                               encoding="utf-8", timeout=timeout)
         except subprocess.TimeoutExpired as e:
             err = e.stderr or ""
             if isinstance(err, bytes):
@@ -74,7 +74,7 @@ class Restic:
             args.append("--use-fs-snapshot")  # or files that a program has open could not be read
         for e in [*exact, *(native.pattern(root + e) if e.startswith("/") else e for e in excludes)]:
             args += ["--exclude", e]
-        p = subprocess.Popen([*args, "--", *paths], env=self.env, text=True, cwd=cwd,
+        p = subprocess.Popen([*args, "--", *paths], env=self.env, encoding="utf-8", cwd=cwd,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         summary, messages, counted = None, [], False
         with p, _killed_on_error(p):
@@ -171,7 +171,7 @@ class Restic:
 
     def unpack(self, snapshot, target, root, on_progress):
         """Like restore, for everything below root. on_progress(bytes done, total) may raise an exception to stop it."""
-        with subprocess.Popen([*self.base, "restore", f"{_id(snapshot)}:{root}", "--target", target], env=self.env, text=True,
+        with subprocess.Popen([*self.base, "restore", f"{_id(snapshot)}:{root}", "--target", target], env=self.env, encoding="utf-8",
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
             messages = []
             try:

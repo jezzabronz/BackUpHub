@@ -37,7 +37,7 @@ with open(restic, "wb") as f:
 os.chmod(restic, 0o755)
 sep = os.pathsep
 subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--name", "backuphub", "--console",
-                "--python-option", "X utf8_mode=1",  # or Windows reads file names with accents from restic wrongly
+                "--python-option", "X utf8=1",  # or Windows reads file names with accents from restic wrongly
                 "--paths", ".", "--collect-submodules", "app", "--collect-submodules", "uvicorn",
                 "--collect-submodules", "websockets", "--collect-all", "pillow_heif", "--collect-all", "argon2", "--hidden-import", "app.__main__",
                 "--add-data", f"{here}/app/static{sep}app/static", "--add-binary", f"{here}/{restic}{sep}.", "--specpath", "build", "native/start.py"], check=True)

@@ -3,6 +3,9 @@ import os
 import runpy
 import sys
 
+if not sys.flags.utf8_mode:
+    raise SystemExit("This program was packed wrongly: names with accents would be lost")
+
 if len(sys.argv) > 2 and sys.argv[1] == "--script":
     if sys.argv[2] != "thumb":
         raise SystemExit(2)
