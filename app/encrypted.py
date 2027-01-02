@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 
-from . import photos
+from . import native, photos
 
 
 class ResticError(Exception):
@@ -68,7 +68,10 @@ class Restic:
         args = [*self.base, "backup", *options]
         if tag:
             args += ["--tag", tag.replace(",", " ")]
-        for e in [*(re.sub(r"([\\*?\[])", r"\\\1", s) for s in skip), *(root + e if e.startswith("/") else e for e in excludes)]:
+        exact = skip if native.WINDOWS else [re.sub(r"([\\*?\[])", r"\\\1", s) for s in skip]
+        if native.WINDOWS:
+            args.append("--use-fs-snapshot")  # or files that a program has open could not be read
+        for e in [*exact, *(native.pattern(root + e) if e.startswith("/") else e for e in excludes)]:
             args += ["--exclude", e]
         p = subprocess.Popen([*args, "--", *paths], env=self.env, text=True, cwd=cwd,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -105,7 +108,7 @@ class Restic:
     def listing(self, show_path):
         """Snapshots, newest first, in the form the web page uses."""
         return [{"id": s["id"], "time": datetime.datetime.fromisoformat(s["time"]).timestamp(),
-                 "name": ", ".join(s.get("tags") or []), "paths": [show_path(p) for p in s["paths"]], "status": "ok"}
+                 "name": ", ".join(s.get("tags") or []), "paths": [show_path(native.shown(p)) for p in s["paths"]], "status": "ok"}
                 for s in sorted(self.snapshots(), key=lambda s: s["time"], reverse=True)]
 
     def ls(self, snapshot, path="/"):

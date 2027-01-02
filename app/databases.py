@@ -11,7 +11,7 @@ import time
 
 import httpx
 
-from . import leaveout
+from . import leaveout, native
 
 ENDINGS = (".db", ".sqlite", ".sqlite3", ".db3")
 MOST = 500
@@ -34,8 +34,8 @@ class DatabaseError(Exception):
 
 
 def room(folder, need):
-    fs = os.statvfs(folder)
-    if fs.f_bavail * fs.f_frsize - need < max(RESERVE, fs.f_blocks * fs.f_frsize // 20):
+    total, free = native.space(folder)
+    if free - need < max(RESERVE, total // 20):
         raise DatabaseError("There is too little space left on this machine's disk for the copy")
 
 
@@ -47,10 +47,10 @@ def find(root, paths, excludes, skip=()):
     skip = {*skip, *(root + s for s in SKIP)}
     for top in paths:
         for folder, folders, files in os.walk(top) if os.path.isdir(top) else [(os.path.dirname(top), [], [os.path.basename(top)])]:
-            folders[:] = [f for f in folders if os.path.join(folder, f) not in skip and not match(os.path.join(folder, f)[len(root):], True)]
+            folders[:] = [f for f in folders if os.path.join(folder, f) not in skip and not match(native.shown(os.path.join(folder, f))[len(root):], True)]
             for f in files:
                 path = os.path.join(folder, f)
-                if f.lower().endswith(ENDINGS) and not match(path[len(root):], False) and not os.path.islink(path):
+                if f.lower().endswith(ENDINGS) and not match(native.shown(path)[len(root):], False) and not os.path.islink(path):
                     try:
                         with open(path, "rb") as x:
                             if x.read(16) == b"SQLite format 3\0":
@@ -85,7 +85,7 @@ def copy_sqlite(path, target, seconds=600):
         logged = f.read(20)[18:] == b"\2\2"  # it has a write-ahead log
     if not logged or os.path.exists(path + "-shm"):  # or SQLite would make that file beside the database
         try:
-            _copy(f"file:{_quote(path)}?mode=ro", target, late)
+            _copy(_uri(path) + "?mode=ro", target, late)
             return
         except sqlite3.OperationalError:
             pass
@@ -105,13 +105,14 @@ def copy_sqlite(path, target, seconds=600):
         else:
             raise DatabaseError("It changed while it was being copied")
         try:
-            _copy(f"file:{_quote(t)}/x", target, late)
+            _copy(_uri(os.path.join(t, "x")), target, late)
         except sqlite3.Error as e:
             raise DatabaseError(str(e)) from None
 
 
-def _quote(path):
-    return path.replace("%", "%25").replace("?", "%3f").replace("#", "%23")
+def _uri(path):
+    path = ("/" + path.replace("\\", "/") if native.WINDOWS else path)
+    return "file:" + path.replace("%", "%25").replace("?", "%3f").replace("#", "%23")
 
 
 def _copy(uri, target, late):

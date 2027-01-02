@@ -4,6 +4,7 @@ import queue
 import threading
 import time
 
+from . import native
 from .readable import TRASH, Readable
 
 # How full a quota may be before its client is warned.
@@ -130,8 +131,8 @@ class Usage:
                 if not self.ready():
                     continue
                 self.hourly()
-                fs = os.statvfs(self.storage)
-                self._remember("", (fs.f_blocks - fs.f_bavail) * fs.f_frsize)
+                total, free = native.space(self.storage)
+                self._remember("", total - free)
                 for c in self.db.q("SELECT id FROM clients"):
                     if (used := self.used(c["id"])) is not None:
                         self._remember(c["id"], used)
@@ -209,8 +210,7 @@ class Usage:
             return None
         quota, used = r[0]["quota"], self.used(cid) or 0
         try:
-            fs = os.statvfs(self.storage)
-            room = fs.f_bavail * fs.f_frsize
+            room = native.space(self.storage)[1]
         except OSError:
             room = 0
         percent = round(100 * used / quota, 1)

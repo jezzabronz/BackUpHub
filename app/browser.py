@@ -12,7 +12,7 @@ from fastapi import HTTPException, Query
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import history, photos, view
+from . import history, native, photos, view
 from .compact import merge_trash
 from .encrypted import ResticError
 from .readable import ReadableError
@@ -53,7 +53,7 @@ def chunks(source):
 
 class Browser:
     def __init__(self):
-        self.root = os.environ.get("HUB_HOST_ROOT", "/host").rstrip("/")
+        self.root = "" if native.ON else os.environ.get("HUB_HOST_ROOT", "/host").rstrip("/")
         self.targets_root = os.environ.get("HUB_TARGETS", "/targets")
         self.restores, self.lock = [], threading.Lock()
         self.differ, self.names, self.binned = history.Differ(), history.Names(), {}
@@ -66,8 +66,15 @@ class Browser:
             raise HTTPException(400, "Invalid path")
         return "/".join([self.root, *parts])
 
+    def real(self, path):
+        """Turn a path as seen on the backed-up machine into one that this process can open."""
+        try:
+            return native.real(self.inside(path))
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+
     def outside(self, path):
-        return path[len(self.root):] or "/"
+        return native.shown(path)[len(self.root):] or "/"
 
     def stored(self, e, path):
         """The path as this storage engine knows it."""
@@ -79,8 +86,7 @@ class Browser:
         for name in sorted(os.listdir(self.targets_root)) if os.path.isdir(self.targets_root) else []:
             full = os.path.join(self.targets_root, name)
             if os.path.isdir(full):
-                fs = os.statvfs(full)
-                out.append({"name": name, "free": fs.f_bavail * fs.f_frsize})
+                out.append({"name": name, "free": native.space(full)[1]})
         return out
 
     def destination(self, body):
@@ -92,7 +98,7 @@ class Browser:
         if ".." in parts or "." in parts or "\0" in body.folder:
             raise HTTPException(400, "Invalid folder")
         dest = os.path.realpath(os.path.join(base, *parts))
-        if not dest.startswith(base + "/"):
+        if not dest.startswith(base + os.sep):
             raise HTTPException(400, "That folder leads outside the restore location")
         if os.path.lexists(dest) and (not os.path.isdir(dest) or os.listdir(dest)):
             raise HTTPException(409, "That folder already has files in it. Choose a new or empty one.")

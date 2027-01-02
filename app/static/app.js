@@ -561,6 +561,7 @@ async function tailnetCard(role, reload) {
       if (!confirm(role === "server" ? "Clients on other networks will not be able to back up. Disconnect?" : "Disconnect from Tailscale? If the server is on another network, backups will fail.")) return;
       await api("DELETE", "/tailnet"); await reload();
     })));
+  if (!t.available) return card("Remote access", intro, para("Install the Tailscale app on this computer, with the same account as the server. Backups then find their way by themselves."));
   return card("Remote access", intro, el("details", {}, el("summary", { textContent: "How to get a key" }), el("ol", {},
     step("Create a free account at Tailscale.", el("p", {}, link("https://tailscale.com", "tailscale.com"), ". Use the same account for the server and its clients.")),
     step("Once per account, limit what clients can reach.", para("In the Tailscale console, open the access controls and add this. If tagOwners or grants is already there, add the lines inside it instead."), code(POLICY.replace("PORT", role === "server" ? location.port || "443" : "8443")),
@@ -1159,7 +1160,7 @@ function jobForm(j, clock, encryptedOnly, canCompact, place = { server: true }) 
   const chosen = new Set(j.paths), name = field("Name", { placeholder: "Photos", value: j.name }), kind = field("Storage", {}, "select");
   const ex = field("Leave out (one pattern per line)", { rows: 3, placeholder: "cache", value: j.excludes.join("\n") }, "textarea"), sched = scheduleEditor(j.schedule, clock);
   const offer = (value, textContent, ok) => ok || j.kind === value ? [el("option", { value, textContent })] : [];
-  kind.input.append(...offer("compact", "Compact (recommended)", place.server && !encryptedOnly && canCompact), ...offer("readable", "Readable, as normal folders", place.server && !encryptedOnly), ...offer("encrypted", "Encrypted", place.server || !place.cloud), ...offer("cloud", "Encrypted, in cloud storage", place.cloud));
+  kind.input.append(...offer("compact", "Compact (recommended)", place.server && !encryptedOnly && canCompact), ...offer("readable", "Readable, as normal folders", place.server && !place.native && !encryptedOnly), ...offer("encrypted", "Encrypted", place.server || !place.cloud), ...offer("cloud", "Encrypted, in cloud storage", place.cloud));
   kind.input.value = j.kind;
   const old = el("input", { type: "checkbox", checked: true }), convert = el("div", {}, el("label", { className: "check" }, old, "Also unencrypt the backups already made"),
     soft("The next backup starts with this. It sends your recovery key to the server, which uses it once and does not keep it. The encrypted copies stay until you delete them on the server's page."));

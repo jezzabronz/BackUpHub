@@ -1,0 +1,61 @@
+name: Windows and Mac clients
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, server: windows_amd64.zip}
+          - {os: macos-latest, server: darwin_arm64.tar.gz}
+          - {os: macos-15-intel, server: darwin_amd64.tar.gz}
+    runs-on: ${{ matrix.os }}
+    defaults: {run: {shell: bash}}
+    env: {PYTHONUTF8: "1"}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -q -r requirements.txt pyinstaller && python native/build.py
+      - name: Test the packed program
+        run: |
+          curl -fsSL -o server.pack https://github.com/restic/rest-server/releases/download/v0.14.0/rest-server_0.14.0_${{ matrix.server }}
+          mkdir tools; if [ "$RUNNER_OS" = Windows ]; then 7z x -y -otools server.pack >/dev/null; else tar -xzf server.pack -C tools; fi
+          export PATH="$PWD/$(dirname "$(find tools -name 'rest-server*' -type f | head -1)"):$PWD/build:$PATH"
+          python -W ignore tests/native_check.py dist/backuphub/backuphub
+      - name: Install it on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:BACKUPHUB_ZIP = (Resolve-Path dist\BackUpHub-windows-amd64.zip).Path
+          Get-Content -Raw native\install-windows.ps1 | iex
+          curl.exe -skf https://127.0.0.1:8443/api/state; if ($LASTEXITCODE) { throw 'It does not run after installing' }
+          $acl = (icacls "$env:ProgramData\BackUpHub") -join ' '; $acl; if ($acl -match 'Users') { throw 'Other users can read the settings' }
+          Get-Content -Raw native\install-windows.ps1 | iex   # once more, as an update
+          curl.exe -skf https://127.0.0.1:8443/api/state; if ($LASTEXITCODE) { throw 'It does not run after an update' }
+          $env:BACKUPHUB_REMOVE = '1'; Get-Content -Raw native\install-windows.ps1 | iex
+          if (Test-Path "$env:ProgramFiles\BackUpHub") { throw 'It was not removed' }
+      - name: Install it on a Mac
+        if: runner.os == 'macOS'
+        run: |
+          export BACKUPHUB_TAR=$(ls "$PWD"/dist/BackUpHub-mac-*.tar.gz)
+          for i in 1 2; do sudo --preserve-env=BACKUPHUB_TAR bash native/install-mac.sh; curl -skf https://127.0.0.1:8443/api/state; done
+          [ "$(sudo stat -f %Lp '/Library/Application Support/BackUpHub')" = 700 ]
+          sudo bash native/install-mac.sh remove; [ ! -e /usr/local/backuphub ]
+      - uses: actions/upload-artifact@v4
+        with: {name: "${{ matrix.os }}", path: "dist/BackUpHub-*", retention-days: 7}
+  release:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions: {contents: write}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {path: out, merge-multiple: true}
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "${GITHUB_REF_NAME#v}" --generate-notes out/* || gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber out/*
+        env: {GH_TOKEN: "${{ github.token }}"}

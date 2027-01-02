@@ -4,9 +4,10 @@ import datetime
 import os
 import re
 import subprocess
-import sys
 import threading
 import time
+
+from . import native
 
 SHOWN = 300
 BIGGEST = 120 << 20
@@ -89,8 +90,8 @@ class Thumbs:
             if len(data) > BIGGEST:
                 return None
         try:
-            p = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(__file__), "thumb.py"), str(side), "raw" if ending(name) in RAW else "plain"],
-                               input=data, capture_output=True, timeout=40, env={"PATH": os.environ.get("PATH", "")}, cwd="/")
+            p = subprocess.run(native.python("thumb", str(side), "raw" if ending(name) in RAW else "plain"),
+                               input=data, capture_output=True, timeout=40, env={k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP") if k in os.environ}, cwd=None if native.ON else "/")
         except subprocess.TimeoutExpired:
             return None
         return p.stdout if p.returncode == 0 and p.stdout[:2] == b"\xff\xd8" else None

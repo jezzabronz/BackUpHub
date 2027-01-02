@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 
+from . import native
 from .places import _mounts, below
 
 MARK = ".backuphub-storage"
@@ -68,6 +69,8 @@ class Place:
             self._use(self.default)
 
     def _disks(self):
+        if not os.path.exists("/proc/self/mountinfo"):
+            return [self.default]
         with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
             points = {point for _, _, point in _mounts(f.read()) if (below(point, self.targets) or "").count("/") >= 2}
         return [self.default, *sorted(points)]
@@ -76,13 +79,13 @@ class Place:
         out, seen = [], set()
         for path in self._disks():
             try:
-                fs, device = os.statvfs(path), os.stat(path).st_dev
+                (total, free), device = native.space(path), os.stat(path).st_dev
             except OSError:
                 continue
-            if path != self.default and (fs.f_flag & os.ST_RDONLY or not fs.f_blocks or device in seen):
+            if path != self.default and (os.statvfs(path).f_flag & os.ST_RDONLY or not total or device in seen):
                 continue
             seen.add(device)
-            out.append({"id": path, "name": self.shown(path), "total": fs.f_blocks * fs.f_frsize, "free": fs.f_bavail * fs.f_frsize,
+            out.append({"id": path, "name": self.shown(path), "total": total, "free": free,
                         "system": device == os.stat(self.data).st_dev, "folder": path != self.default,
                         "found": holds_backups(path) or holds_backups(os.path.join(path, "backuphub"))})
         return out

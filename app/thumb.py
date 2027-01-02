@@ -2,8 +2,12 @@
 pictures have had security holes, so this runs without rights and with little memory. Usage: thumb.py SIDE RAW < file > jpeg"""
 import io
 import os
-import resource
 import sys
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
 
 
 def main():
@@ -17,9 +21,13 @@ def main():
     Image.preinit()
     Image.MAX_IMAGE_PIXELS = 150_000_000
     data = sys.stdin.buffer.read()
-    for what, most in ((resource.RLIMIT_AS, 1 << 30), (resource.RLIMIT_CPU, 20), (resource.RLIMIT_NOFILE, 16), (resource.RLIMIT_FSIZE, 0)):
-        resource.setrlimit(what, (most, most))
-    if os.getuid() == 0:
+    for what, most in (("RLIMIT_AS", 1 << 30), ("RLIMIT_CPU", 20), ("RLIMIT_NOFILE", 16), ("RLIMIT_FSIZE", 0)) if resource else ():
+        try:
+            resource.setrlimit(getattr(resource, what), (most, most))
+        except (OSError, ValueError):
+            if sys.platform != "darwin":  # a Mac does not limit memory this way
+                raise
+    if hasattr(os, "getuid") and os.getuid() == 0:
         try:
             os.setgroups([])
             os.setgid(65534)

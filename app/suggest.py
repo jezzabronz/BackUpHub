@@ -2,7 +2,7 @@
 import os
 import time
 
-from . import leaveout
+from . import leaveout, native
 
 SECONDS = 100
 SMALLEST = 20 << 20
@@ -50,7 +50,7 @@ def look(root, paths, excludes, skip=(), stop=lambda: False, say=lambda n: None)
                 return (path if "/" in p else p), about
         if folder:
             try:
-                with open(root + path + "/CACHEDIR.TAG", "rb") as f:
+                with open(native.real(root + path) + "/CACHEDIR.TAG", "rb") as f:
                     if f.read(len(TAG)) == TAG:
                         return path, "A cache, by the program's own label"
             except OSError:
@@ -70,7 +70,7 @@ def look(root, paths, excludes, skip=(), stop=lambda: False, say=lambda n: None)
             continue
         for e in entries:
             folder = e.is_dir(follow_symlinks=False)
-            shown = e.path[len(root):]
+            shown = native.shown(e.path)[len(root):]
             if e.path in skip or already(shown, folder):
                 continue
             hit = inside or what(shown, folder)

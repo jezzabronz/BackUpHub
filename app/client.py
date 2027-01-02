@@ -18,7 +18,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import alerts, cloud, copies, databases, forecast, monitor, places, proof, speed, suggest, thin, tunnel, unusual
+from . import alerts, cloud, copies, databases, forecast, monitor, native, places, proof, speed, suggest, thin, tunnel, unusual
 from .browser import Browser, guarded
 from .compact import END, PREFIX, Compact
 from .core import DB, restart
@@ -83,7 +83,7 @@ def pinned_context(pem):
 
 def build(data, require, port, web_cert_path):
     browser = Browser()
-    inside, outside = browser.inside, browser.outside
+    outside = browser.outside
     db = DB(os.path.join(data, "client.db"), SCHEMA)
     for column in {"uid", "convert", "databases"} - {c["name"] for c in db.q("PRAGMA table_info(jobs)")}:
         db.q(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
@@ -344,7 +344,7 @@ def build(data, require, port, web_cert_path):
             e = engine(j)
             made = next(s["time"] for s in (e.listing(outside) if e.prefixed else e.listing()) if s["id"] == snapshot)
             result = proof.run(e, snapshot, made, [browser.stored(e, p) for p in j["paths"]],
-                               lambda p: (p, outside(p)) if e.prefixed else (browser.root + p, p), on_progress=say)
+                               lambda p: (native.real(p if e.prefixed else browser.root + p), outside(p) if e.prefixed else p), on_progress=say)
         except Exception as x:
             result = {"ok": False, "files": 0, "compared": 0, "bytes": 0, "message": str(getattr(x, "detail", None) or x or type(x).__name__)[:500]}
         db.set("proof-" + j["uid"], {**result, "at": time.time()})
@@ -368,7 +368,7 @@ def build(data, require, port, web_cert_path):
             progress[run] = {**p, "current": current, "percent": percent}
 
         try:
-            paths = [inside(p) for p in j["paths"]]
+            paths = [browser.real(p) for p in j["paths"]]
             missing = [outside(p) for p in paths if not os.path.lexists(p)]
             if missing:
                 raise ResticError("Not found: " + ", ".join(missing))
@@ -501,7 +501,7 @@ def build(data, require, port, web_cert_path):
     def overview():
         s, now = db.get("server"), status()
         quota = now["storage"] if (now["storage"] or {}).get("quota") else None
-        return {"full_in": forecast.words(forecast.days_left(ask_usage(), quota["total"])) if quota else None, "can_pin": bool((contact["reply"] or {}).get("pins")), "cloud": bool(db.get("cloud")), "status": {j["id"]: j for j in now["jobs"]}, "unusual": [r["src"] for r in watch.waiting("")], "has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "can_compact": bool((contact["reply"] or {}).get("compact")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
+        return {"full_in": forecast.words(forecast.days_left(ask_usage(), quota["total"])) if quota else None, "native": native.ON, "can_pin": bool((contact["reply"] or {}).get("pins")), "cloud": bool(db.get("cloud")), "status": {j["id"]: j for j in now["jobs"]}, "unusual": [r["src"] for r in watch.waiting("")], "has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "can_compact": bool((contact["reply"] or {}).get("compact")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
@@ -664,7 +664,7 @@ def build(data, require, port, web_cert_path):
         """Looks for caches and such in these folders, in the background."""
         if looking["status"] == "running":
             raise HTTPException(409, "Still looking through the folders of the last time. Try again in a minute")
-        paths = [inside(p) for p in body.paths]
+        paths = [browser.real(p) for p in body.paths]
         looking.clear()
         looking.update(status="running", files=0)
 
@@ -770,8 +770,10 @@ def build(data, require, port, web_cert_path):
 
     @ui.get("/client/files")
     def files(path: str = "/"):
+        if native.WINDOWS and not path.strip("/"):
+            return [{"name": d + ":", "path": "/" + d, "dir": True} for d in native.drives()]
         try:
-            with os.scandir(inside(path)) as it:
+            with os.scandir(browser.real(path)) as it:
                 return sorted(({"name": e.name, "path": outside(e.path), "dir": e.is_dir(follow_symlinks=False)}
                                for e in it), key=lambda n: (not n["dir"], n["name"].lower()))
         except OSError as e:
@@ -789,9 +791,11 @@ def build(data, require, port, web_cert_path):
                 raise HTTPException(400, "This machine is not a backup server")
             body.paths, body.excludes = [], []
             return
+        if native.ON and body.kind == "readable":
+            raise HTTPException(400, "Windows and Mac can use Compact, Encrypted or cloud storage")
         if not body.paths:
             raise HTTPException(422, "Add at least one file or folder")
-        paths = [outside(inside(p)) for p in body.paths]
+        paths = [outside(browser.real(p)) for p in body.paths]
         if body.kind == "readable":
             guarded(tunnel.rules, paths, body.excludes, [])
 

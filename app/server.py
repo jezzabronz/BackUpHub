@@ -376,7 +376,8 @@ def build(data, require, port, web_cert):
     def snapshots_for(src):
         cid, _, job = src.partition(".")
         marked = kept.of(cid, job)
-        return [{**s, "pinned": marked.get(s["id"])} for s in engine_for(src).listing(*([] if job else [browser.outside]))]
+        e = engine_for(src)
+        return [{**s, "pinned": marked.get(s["id"])} for s in e.listing(*([] if job else [browser.outside if e.prefixed else str]))]
 
     browser.attach(ui, "/server/sources/{src}", engine_for, snapshots_for)
 
@@ -436,6 +437,9 @@ def build(data, require, port, web_cert):
         client_row(cid)
         repo = Restic(os.path.join(storage, cid), body.recovery_key.strip())
         guarded(repo.check_connection)
+        # Backups of Windows and Mac have the machine's own paths, and those of Docker have /host in front.
+        newest = max(guarded(repo.snapshots), key=lambda s: s["time"], default=None)
+        repo.prefixed = not newest or any(p == browser.root or p.startswith(browser.root + "/") for p in newest["paths"])
         unlocked[caller.get(), cid] = (repo, time.time() + 1800)
         return {"ok": True}
 

@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from . import leaveout, photos, squeeze
+from . import leaveout, native, photos, squeeze
 
 STAMP = "%Y-%m-%d_%H%M%S"
 NAME = re.compile(r"\d{4}-\d\d-\d\d_\d{6}")
@@ -29,8 +29,8 @@ class ReadableError(Exception):
 
 def _room(path):
     """(bytes free, bytes that must stay free so the machine keeps working)"""
-    fs = os.statvfs(path)
-    return fs.f_bavail * fs.f_frsize, min(20 << 30, fs.f_blocks * fs.f_frsize // 20)
+    total, free = native.space(path)
+    return free, min(20 << 30, total // 20)
 
 
 def _gib(n):

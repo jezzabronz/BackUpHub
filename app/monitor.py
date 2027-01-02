@@ -11,7 +11,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import __version__
+from . import __version__, native
 from .core import digest
 
 # How long the other machine may be silent before it counts as disconnected.
@@ -30,10 +30,9 @@ def fingerprint(cert_path):
 
 def disk(path, warn):
     try:
-        fs = os.statvfs(path)
+        total, free = native.space(path)
     except OSError:
         return {"total": 0, "free": 0, "used_percent": 0, "low": False}  # the missing disk is reported by itself
-    total, free = fs.f_blocks * fs.f_frsize, fs.f_bavail * fs.f_frsize
     used = round(100 * (1 - free / total), 1) if total else 0
     return {"total": total, "free": free, "used_percent": used, "low": used >= warn}
 
