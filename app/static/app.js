@@ -344,16 +344,17 @@ async function serverPage() {
       ...c.readable.map(b => ({ id: b.id, name: b.name, note: [twice(b, c.readable), amount(b.id)].filter(Boolean).join(", "), src: src + "." + b.id, archives: packs(b), more: () => browse(b.name + " from " + c.name, src + "." + b.id, serverPage, packs(b)) })),
       ...(c.encrypted ? [{ id: "encrypted", name: "Encrypted backups", owner: c.name, note: "Needs the recovery key", unlock: key => api("POST", src + "/unlock", { recovery_key: key }), kids: async () => byJob(src, await api("GET", src + "/snapshots"), () => openClient(c), c.readable.map(b => b.name)) }] : [])] };
   }), "Open a machine, then one of its backups");
+  const album = disk && photoCard(disk);
   const tabs = tabbed([
     ["overview", "Overview", tiles, el("div", { className: "three" }, card("Space by client", shares), card("Whole backup disk over time", whole), card("Clients", health))],
-    ["explorer", "Explorer", disk.node],
+    ["explorer", "Explorer", disk.node], ["photos", "Photos", album.node],
     ["clients", "Clients", list, card("Add a client", name.node, quota.node, only.node, soft("Old backups of a new client are deleted automatically, and deleted files after 6 months. Change this with Old backups, on its card."), el("div", { className: "row" }, button("Create pairing code", async () => showCode(await api("POST", "/server/invites", { name: name.input.value.trim(), quota: quota.value(), encrypted_only: only.input.checked }),
       "Paste this into the client. It works once and expires in an hour."), "primary")), out)],
     ["storage", "Storage", card("Storage", s.storage.chosen && soft("Kept in " + s.storage.name),
       s.disk_total > 0 && meter(s.disk_total - s.disk_free, s.disk_total), sharing,
       addr.node, el("div", { className: "row" }, button("Save address", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); await serverPage(); }))), checks, graphs],
     ["recovery", "Recovery", ...guideCards(s)],
-    ["settings", "Settings", spread(await tailnetCard("server", serverPage), await monitorCard(true), await alertsCard(), await twoStepCard(), roleCard(state))]], id => disk.shown(id === "explorer"));
+    ["settings", "Settings", spread(await tailnetCard("server", serverPage), await monitorCard(true), await alertsCard(), await twoStepCard(), roleCard(state))]], id => { disk.shown(id === "explorer"); album.shown(id === "photos"); });
   main.replaceChildren(tabs.bar,
     s.storage.problem ? card("The backup disk needs attention", el("div", { className: "failed", textContent: s.storage.problem }), state.guided && el("div", { className: "row" }, button("Choose a disk", async () => { const parts = await storageStep(); main.replaceChildren(card("Where should backups be kept?", ...parts.slice(0, -1), el("div", { className: "row" }, parts.at(-1), button("Back", serverPage)))); }))) : "",
     s.address ? el("div", { className: "ready " + (s.store_running ? "ok" : "failed"), textContent: s.store_running ? "Ready for backups" : "Storage service is not running" }) : el("div", { className: "ready warning", textContent: "Clients cannot connect until this server has an address. Set it under Storage." }), ...tabs.panels);
@@ -776,9 +777,9 @@ function diffView(before, after) {
 // at(file) says which backup a file is in, and its path there.
 const FORMATS = { pdf: "pdf", video: "mp4 m4v webm ogv mov", audio: "mp3 m4a aac ogg oga opus wav flac" }, TEXT_LIMIT = 1 << 20, COMPARE_LIMIT = 4 << 20;
 function viewer(mates, first, at, comparing = false) {
-  const format = n => { const ext = n.name.split(".").pop().toLowerCase(); return n.view === "text" ? "text" : n.view === "page" && ext !== "svg" ? "page" : Object.keys(FORMATS).find(f => FORMATS[f].split(" ").includes(ext)) || "image"; };
+  const format = n => { if (n.preview) return "image"; const ext = n.name.split(".").pop().toLowerCase(); return n.view === "text" ? "text" : n.view === "page" && ext !== "svg" ? "page" : Object.keys(FORMATS).find(f => FORMATS[f].split(" ").includes(ext)) || "image"; };
   const visual = n => ["image", "video"].includes(format(n)), list = (mates || [first]).filter(n => n === first || (!n.dir && n.view && visual(n) === visual(first)));
-  const url = (n, show) => { const a = at(n); return "/api" + a.from + "/download?" + (show ? "show=true&" : "") + "path=" + encodeURIComponent(a.path); };
+  const url = (n, show) => { const a = at(n); if (show && n.preview) return "/api" + n.preview; return "/api" + a.from + "/download?" + (show ? "show=true&" : "") + "path=" + encodeURIComponent(a.path); };
   const title = el("strong"), count = el("span", { className: "soft", role: "status" }), stage = el("div", { className: "stage" }), tab = el("a", { target: "_blank", rel: "noopener", textContent: "New tab" }), save = el("a", { textContent: "Download" });
   let i = list.indexOf(first), stop = new AbortController(), plain = stop, x0 = null;
   const fail = (signal, text) => { if (!signal.aborted) stage.replaceChildren(el("p", { className: "sorry", textContent: text || "Your browser could not show this file. Download it instead." })); };
@@ -904,6 +905,53 @@ function restorer(targets) {
   return { ask, result, askRestore, versions, poll, link, show, fileActions };
 }
 
+// The photos in every backup, by month. Each backup is asked by itself, and what has come in is shown meanwhile.
+function photoCard(disk) {
+  const state = soft(""), pick = field("Month", {}, "select"), turn = el("div", { className: "row" }), grid = el("div", { className: "photos" }), ask = el("div"), nav = el("div", { hidden: true }, ...pick.node, turn), box = card("Photos", state, nav, grid, ask);
+  const nice = m => m === "unknown" ? "No date" : new Date(+m.slice(0, 4), m.slice(5) - 1, 1).toLocaleDateString(undefined, { year: "numeric", month: "long" });
+  let sources, months = new Map(), round = 0, tools;
+  const from = p => p.src + "/" + p.snapshot;
+  async function open(m) {
+    const mine = ++round, all = [], seen = new Set(); let more = 0;
+    pick.input.value = m; grid.replaceChildren(); ask.replaceChildren(); state.textContent = "Loading " + nice(m) + "...";
+    const results = await Promise.all([...months.get(m)].map(src => api("GET", src + "/photos?month=" + m).then(d => ({ src, d })).catch(e => ({ src, e }))));
+    if (mine !== round) return;
+    for (const { src, d } of results) if (d) { more += d.more; for (const p of d.photos) { const id = (disk.many ? src.split(".")[0] : "") + p.path; if (!seen.has(id)) { seen.add(id); all.push({ ...p, src }); } } }
+    all.sort((a, b) => b.taken - a.taken);
+    for (const p of all) if (!p.movie && p.view !== "media") p.preview = from(p) + "/thumb?side=1600&path=" + encodeURIComponent(p.path);
+    for (const p of all) p.view = "media";
+    const bad = results.find(r => r.e);
+    state.textContent = all.length + (all.length === 1 ? " photo or film" : " photos and films") + " in " + nice(m) + "." + (more ? " " + more + " more are not shown." : "") + (bad ? " One backup could not be read: " + bad.e.message : "");
+    grid.replaceChildren(...all.map(p => {
+      const b = button("", () => viewer(all, p, x => ({ from: from(x), path: x.path })), "photo"), name = el("span", { className: "name", textContent: p.name });
+      if (p.movie) b.append(el("span", { className: "film", textContent: "\u25b6" }), name);
+      else { const img = el("img", { alt: p.name, loading: "lazy", src: "/api" + from(p) + "/thumb?path=" + encodeURIComponent(p.path) }); img.onerror = () => img.replaceWith(name); b.append(img); }
+      b.title = p.path + "\n" + when(p.taken) + (p.deleted ? "\nDeleted, found missing on " + when(p.deleted) : "");
+      const redo = button("Restore", async () => { tools ??= restorer(await api("GET", "/targets")); ask.replaceChildren(tools.ask, tools.result); await tools.versions(p.src, p.path); }, "link"); redo.setAttribute("aria-label", "Versions of " + p.name);
+      return el("figure", {}, b, el("figcaption", {}, p.deleted && el("span", { className: "tag deleted", textContent: "Deleted" }), redo));
+    }));
+  }
+  const step = by => () => { const i = pick.input.selectedIndex + by; if (i >= 0 && i < pick.input.options.length) return open(pick.input.options[i].value); };
+  turn.append(button("Newer", step(-1)), button("Older", step(1)));
+  pick.input.onchange = () => open(pick.input.value).catch(e => say(e.message));
+  async function start() {
+    state.textContent = "Looking for photos. The first time can take a few minutes.";
+    const [list, skipped] = await disk.everySource(), counts = new Map(), failed = [];
+    for (const [i, [name, k]] of list.entries()) {
+      state.textContent = "Looking for photos in " + name + " (" + (i + 1) + " of " + list.length + "). The first time can take a few minutes.";
+      try { for (const [m, n] of (await api("GET", k.src + "/photos")).months) { counts.set(m, (counts.get(m) || 0) + n); if (!months.has(m)) months.set(m, new Set()); months.get(m).add(k.src); } } catch (e) { failed.push(name + ": " + e.message); }
+      if (!box.isConnected) return;
+    }
+    const order = [...counts.keys()].sort((a, b) => a === "unknown" ? 1 : b === "unknown" ? -1 : b < a ? -1 : 1);
+    const note = (skipped.length ? " Photos in encrypted backups are not shown, because the server cannot open them." : "") + (failed.length ? " Could not look in " + failed.join("; ") : "");
+    if (note) box.append(soft(note.trim()));
+    if (!order.length) { state.textContent = "No photos were found in the backups."; return; }
+    pick.input.replaceChildren(...order.map(value => el("option", { value, textContent: nice(value) + " (" + counts.get(value) + ")" }))); nav.hidden = false;
+    await open(order[0]);
+  }
+  return { node: box, shown(on) { if (on && !sources) { sources = true; start().catch(e => { sources = false; state.textContent = e.message; }); } } };
+}
+
 // Every backup as one set of folders. top() gives the first level. A folder there has either kids(), or the src its files come from.
 // One with unlock(key) is encrypted: it asks for the key each time it is entered, and locks again when it is left.
 function fileSystem(top, rootNote) {
@@ -986,6 +1034,16 @@ function fileSystem(top, rootNote) {
     first = null;
     try { await files.open(0, lastPath); } catch (e) { if (lastPath === "/") throw e; await files.open(); }
   }
+  // [name, folder] for every backup that can be opened, and who has some that cannot.
+  async function everySource() {
+    const todo = [], skipped = [];
+    for (const top0 of await top()) {
+      if (top0.src) { todo.push([top0.name, top0]); continue; }
+      try { for (const k of await top0.kids()) k.src ? todo.push([(disk.many ? top0.name + ": " : "") + k.name, k]) : k.unlock && skipped.push(k.owner); } catch (e) { if (e.status !== 423) throw e; skipped.push(top0.name); }
+    }
+    // Every encrypted job is in the same place, so it only has to be searched once.
+    return [[...new Map(todo.map(([name, k]) => [k.src, [todo.filter(x => x[1].src === k.src).length > 1 ? "Encrypted backups" : name, k]])).values()], skipped];
+  }
   // Looks in every backup that can be opened, one after the other, because each can take a while.
   const wanted = field("Find a file in every backup", { type: "search", placeholder: "holiday 2019 jpg" }), hits = el("div");
   let round = 0;
@@ -993,13 +1051,8 @@ function fileSystem(top, rootNote) {
     const q = wanted.input.value.trim(), mine = ++round;
     if (!q) return hits.replaceChildren();
     tools ??= restorer(await api("GET", "/targets"));
-    const todo = [], skipped = [], state = soft("Looking"), list = el("div", { className: "files" });
-    for (const top0 of await top()) {
-      if (top0.src) { todo.push([top0.name, top0]); continue; }
-      try { for (const k of await top0.kids()) k.src ? todo.push([(disk.many ? top0.name + ": " : "") + k.name, k]) : k.unlock && skipped.push(k.owner); } catch (e) { if (e.status !== 423) throw e; skipped.push(top0.name); }
-    }
-    // Every encrypted job is in the same place, so it only has to be searched once.
-    const once = [...new Map(todo.map(([name, k]) => [k.src, [todo.filter(x => x[1].src === k.src).length > 1 ? "Encrypted backups" : name, k]])).values()];
+    const state = soft("Looking"), list = el("div", { className: "files" });
+    const [once, skipped] = await everySource();
     hits.replaceChildren(state, list);
     let n = 0, failed = [];
     for (const [i, [name, k]] of once.entries()) {
@@ -1016,7 +1069,7 @@ function fileSystem(top, rootNote) {
   const finder = el("div", { className: "finder" }, ...wanted.node, el("div", { className: "row" }, go), hits);
   const disk = { many: rootNote.startsWith("Open a machine") };
   let busy = Promise.resolve();
-  return { node: card("Explorer", finder, box), shown(on) {
+  return { everySource, many: rootNote.startsWith("Open a machine"), node: card("Explorer", finder, box), shown(on) {
     busy = busy.then(async () => {
       if (on) return enter();
       if (!unlocked) return;
@@ -1257,12 +1310,13 @@ async function clientPage() {
     ...(!s.server ? [] : await api("GET", "/client/readable")).map(b => { const src = "/client/sources/readable." + b.id; return { id: b.id, name: b.name, note: b.compact ? "Compact" : "Readable", src, archives: packs(b), more: () => browse(b.name, src, clientPage, packs(b)) }; }),
     ...(s.cloud ? [{ id: "cloud", name: "Cloud storage", note: "Encrypted", kids: async () => byJob("/client/sources/cloud", await api("GET", "/client/sources/cloud/snapshots"), () => browse("cloud storage", "/client/sources/cloud", clientPage, ["zip", "tar"]), s.jobs.filter(j => j.kind !== "cloud").map(j => j.name)) }] : []),
     s.server && { id: "encrypted", name: "Encrypted backups", note: "From every encrypted job", kids: async () => byJob("/client/sources/remote", await api("GET", "/client/sources/remote/snapshots"), () => browse("the server", "/client/sources/remote", clientPage, ["zip", "tar"]), s.jobs.filter(j => j.kind !== "encrypted").map(j => j.name)) }].filter(Boolean), "This machine's backups");
+  const album = disk && photoCard(disk);
   const tabs = tabbed([
     ["overview", "Overview", tiles, el("div", { className: "four" }, s.server && card("What uses the space", space, shares), s.server && card("Space used over time", graph), card("Recent days", month), card("How long the latest backup took", times))],
-    ...(disk ? [["explorer", "Explorer", disk.node]] : []),
+    ...(disk ? [["explorer", "Explorer", disk.node], ["photos", "Photos", album.node]] : []),
     ["jobs", "Jobs", card("Backup jobs", el("div", { className: "row top" }, button("Add a job", addPage, "primary"), s.server && button("Browse all backups", allBackups)), jobs), spread(s.server && s.jobs.some(j => j.kind === "encrypted") && oldCard(s), copyCard)],
     ["history", "History", card("History", el("div", { className: "wide" }, runs))],
-    ["settings", "Settings", spread(s.server && pairing, await cloudCard(), await databaseCard(), await speedCard(), await tailnetCard("client", clientPage), await monitorCard(), await alertsCard(), await twoStepCard(), roleCard(state))]], id => disk && disk.shown(id === "explorer"));
+    ["settings", "Settings", spread(s.server && pairing, await cloudCard(), await databaseCard(), await speedCard(), await tailnetCard("client", clientPage), await monitorCard(), await alertsCard(), await twoStepCard(), roleCard(state))]], id => { if (disk) { disk.shown(id === "explorer"); album.shown(id === "photos"); } });
   main.replaceChildren(tabs.bar, trouble, live.node, s.server ? "" : pairing, ...tabs.panels);
   tabs.start();
   if (s.server) measure().catch(() => {});

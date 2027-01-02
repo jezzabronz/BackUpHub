@@ -6,6 +6,8 @@ import os
 import re
 import subprocess
 
+from . import photos
+
 
 class ResticError(Exception):
     def __init__(self, text="", code=None):
@@ -116,9 +118,9 @@ class Restic:
         return sorted(out, key=lambda n: (n["type"] != "dir", n["name"].lower()))
 
     def names(self, snapshot):
-        """The path of every file in a snapshot."""
+        """[(path, when it was changed)] of every file in a snapshot."""
         nodes = (json.loads(line) for line in self._run("ls", _id(snapshot)).splitlines())
-        return [n["path"] for n in nodes if "path" in n and n.get("type", "dir") != "dir"]
+        return [(n["path"], _when(n["path"], n.get("mtime"))) for n in nodes if "path" in n and n.get("type", "dir") != "dir"]
 
     def diff(self, old, new):
         """[[path, "replaced" | "new" | "deleted"]] for the files that differ between two snapshots."""
@@ -193,6 +195,16 @@ class Restic:
         # restic exits 0 even when an append-only server refuses, so look for ourselves.
         if any(s["id"].startswith(snapshot) for s in self.snapshots()):
             raise ResticError("The server refused to delete this snapshot")
+
+
+def _when(path, text):
+    """Only worked out for photos, because it is not needed for the rest and there can be millions."""
+    if not text or not photos.wanted(path):
+        return 0
+    try:
+        return datetime.datetime.fromisoformat(text).timestamp()
+    except (ValueError, OverflowError):
+        return 0
 
 
 def _id(snapshot):

@@ -1,5 +1,6 @@
 """Readable storage, kept on the server: dated folders of normal files. Unchanged files are hard links."""
 import collections
+import contextlib
 import datetime
 import errno
 import os
@@ -11,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from . import leaveout, squeeze
+from . import leaveout, photos, squeeze
 
 STAMP = "%Y-%m-%d_%H%M%S"
 NAME = re.compile(r"\d{4}-\d\d-\d\d_\d{6}")
@@ -191,11 +192,16 @@ class Readable:
         return sorted(out, key=lambda n: (n["type"] != "dir", n["name"].lower()))
 
     def names(self, snapshot):
-        """The path of every file in a snapshot."""
+        """[(path, when it was changed)] of every file in a snapshot. Only photos have the time, because it is slow to get."""
         top, out = self.path(snapshot), []
         for folder, folders, files in os.walk(top):
             here = folder[len(top):]
-            out += [f"{here}/{f}".encode("utf-8", "replace").decode() for f in files + [d for d in folders if os.path.islink(os.path.join(folder, d))]]
+            for f in files + [d for d in folders if os.path.islink(os.path.join(folder, d))]:
+                shown, at = f"{here}/{f}".encode("utf-8", "replace").decode(), 0
+                if photos.wanted(shown):
+                    with contextlib.suppress(OSError):
+                        at = os.lstat(os.path.join(folder, f)).st_mtime
+                out.append((shown, at))
         return out
 
     def diff(self, old, new):
@@ -300,7 +306,7 @@ class Readable:
         out = {}
         for date in self._trash_dates():
             when = datetime.datetime.strptime(date, STAMP).timestamp()
-            for p in self.names(IN_TRASH + date):
+            for p, _ in self.names(IN_TRASH + date):
                 out.setdefault(p, (when, IN_TRASH + date))
         return out
 

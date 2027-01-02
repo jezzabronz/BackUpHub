@@ -95,6 +95,12 @@ class RemoteReadable:
         except ReadableError as e:
             raise ReadableError("The server needs the newest BackUpHub version for this") from None if str(e) == "Not Found" else e
 
+    def album(self, month):
+        try:
+            return self._json("/photos", month=month)
+        except ReadableError as e:
+            raise ReadableError("The server needs the newest BackUpHub version for this") from None if str(e) == "Not Found" else e
+
     def open_file(self, snapshot, path):
         return self._chunks(f"/{snapshot}/file", path=path)
 
