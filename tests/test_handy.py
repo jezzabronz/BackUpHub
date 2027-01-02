@@ -244,7 +244,7 @@ class Handy(EndToEndTestCase):
             started = time.time()
             self.assertEqual(self.run_job(jid)["status"], "ok")
             took = time.time() - started
-            self.assertTrue(4.5 < took < 25, (kind, took))  # 10 MB at 2 MB/s
+            self.assertTrue(4.5 < took < 60, (kind, took))  # 10 MB at 2 MB/s, and a test restore. The upper one is only for getting stuck
         self.ok(self.c.put("/client/speed", json={"enabled": False}))
         os.rename(f"{self.t}/host/docs/big.bin", f"{self.t}/host/docs/big2.bin")
         started = time.time()

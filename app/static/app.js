@@ -176,8 +176,14 @@ function tabbed(list, shown = () => {}) {
 }
 const goTab = id => history.replaceState(null, "", "#" + id);
 
+// The window of the app for Windows and Mac. It has no tabs and no Back button.
+const DESKTOP = navigator.userAgent.includes("BackUpHub desktop");
+if (DESKTOP) document.addEventListener("click", e => { const a = e.target.closest?.("a[href^='/api/']"); if (a && !a.target) a.download = ""; }, true);
+
 function signIn(state) {
-  const code = field("Setup code (shown in the container log)", { autocomplete: "off" });
+  const given = location.hash.match(/^#setup=([0-9a-f]+)$/);  // the installer passes it on
+  const code = field(given ? "Setup code (filled in for you)" : DESKTOP ? "Setup code (run the installer again to have it filled in)" : "Setup code (shown in the container log)", { autocomplete: "off" });
+  if (given) { code.input.value = given[1]; history.replaceState(null, "", "/"); }
   const pw = field(state.setup_needed ? "Choose a password (12 characters or more)" : "Password", { type: "password", autocomplete: state.setup_needed ? "new-password" : "current-password" });
   const second = field("Code from your authenticator app, or a spare code", { autocomplete: "one-time-code", inputMode: "text" }), ask = el("div", { hidden: true }, ...second.node);
   const go = button(state.setup_needed ? "Finish setup" : "Sign in", async () => {
@@ -820,7 +826,7 @@ function viewer(mates, first, at, comparing = false) {
   const format = n => { if (n.preview) return "image"; const ext = n.name.split(".").pop().toLowerCase(); return n.view === "text" ? "text" : n.view === "page" && ext !== "svg" ? "page" : Object.keys(FORMATS).find(f => FORMATS[f].split(" ").includes(ext)) || "image"; };
   const visual = n => ["image", "video"].includes(format(n)), list = (mates || [first]).filter(n => n === first || (!n.dir && n.view && visual(n) === visual(first)));
   const url = (n, show) => { const a = at(n); if (show && n.preview) return "/api" + n.preview; return "/api" + a.from + "/download?" + (show ? "show=true&" : "") + "path=" + encodeURIComponent(a.path); };
-  const title = el("strong"), count = el("span", { className: "soft", role: "status" }), stage = el("div", { className: "stage" }), tab = el("a", { target: "_blank", rel: "noopener", textContent: "New tab" }), save = el("a", { textContent: "Download" });
+  const title = el("strong"), count = el("span", { className: "soft", role: "status" }), stage = el("div", { className: "stage" }), tab = el("a", { target: "_blank", rel: "noopener", textContent: "New tab", hidden: DESKTOP }), save = el("a", { textContent: "Download" });
   let i = list.indexOf(first), stop = new AbortController(), plain = stop, x0 = null;
   const fail = (signal, text) => { if (!signal.aborted) stage.replaceChildren(el("p", { className: "sorry", textContent: text || "Your browser could not show this file. Download it instead." })); };
   async function read(from, limit, signal) {

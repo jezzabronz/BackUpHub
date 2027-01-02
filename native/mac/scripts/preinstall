@@ -1,0 +1,8 @@
+#!/bin/bash
+# Stops an earlier version and removes its program. The settings are kept.
+launchctl bootout system/io.github.jezzabronz.backuphub 2>/dev/null
+user=$(stat -f %u /dev/console)
+launchctl bootout "gui/$user/io.github.jezzabronz.backuphub.tray" 2>/dev/null
+pkill -f '^/Applications/BackUpHub.app/Contents/MacOS/BackUpHub' 2>/dev/null
+rm -rf /usr/local/backuphub /Applications/BackUpHub.app
+exit 0

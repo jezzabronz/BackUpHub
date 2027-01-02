@@ -13,7 +13,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Schedules**, set per job in the browser.
 - **Live progress**: a progress bar and the file being backed up right now.
 - **Browse and restore from either machine**, as normal files and folders in the **Explorer** tab. Photos, videos, PDFs and text open in the page, with arrows to the next one. Text that has an older version can be compared with it, line by line. If the client dies, the server's page has a full recovery guide.
-- **Windows and Intel Mac clients**, without Docker. Newer Macs are coming later.
+- **Apps for Windows and Mac**, with a normal installer, a tray icon and their own window. No Docker needed.
 - **Whole-machine restore** of a Linux machine onto an empty disk, from a USB stick.
 - **Remote clients**: back up from another network through Tailscale, built in, with no router ports to open.
 - **Servers can back up to other servers**, and one machine can be a server and a client at once.
@@ -262,33 +262,27 @@ The server still needs an address under **Storage**, even if every client is rem
 
 ### Windows and Mac
 
-A Windows PC or a Mac with an Intel chip can be a client, without Docker. The server still has to run on Linux.
+A Windows PC or a Mac can be a client, without Docker. The server still has to run on Linux.
 
-**Macs with an Apple chip (M1 and later) do not work yet.** That version is written but has not passed its tests. To see which chip yours has, open the Apple menu and **About This Mac**.
+Download the installer from the [newest release](https://github.com/jezzabronz/BackUpHub/releases/latest) and open it:
 
-**Windows 10 or 11:** right-click Start, open **Terminal (Admin)** or PowerShell as administrator, and run:
+- **Windows 10 or 11:** `BackUpHub-Setup.exe`. Windows may say that it protected your PC, as the program is not signed. Choose **More info**, then **Run anyway**.
+- **Mac:** `BackUpHub-mac-apple.pkg` for one with an Apple chip (M1 and later), or `BackUpHub-mac-intel.pkg`. To see which chip yours has, open the Apple menu and **About This Mac**. macOS blocks it at first, as it is not signed. Open **System Settings**, **Privacy & Security**, and choose **Open Anyway**.
 
-```powershell
-irm https://raw.githubusercontent.com/jezzabronz/BackUpHub/main/native/install-windows.ps1 | iex
-```
+BackUpHub opens in its own window with the setup code filled in. Choose a password, and pair it as usual.
 
-**Mac with an Intel chip:** open Terminal and run:
+**On a Mac, let it read your files:** open **System Settings**, **Privacy & Security**, **Full Disk Access**, and add `/usr/local/backuphub/backuphub` and `/usr/local/backuphub/_internal/restic` (press Cmd+Shift+G to type a path). Without this, a Mac hides folders such as Documents and Photos from it.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/jezzabronz/BackUpHub/main/native/install-mac.sh | sudo bash
-```
+The icon near the clock, or in the menu bar on a Mac, shows how the backups are: green is fine, blue is backing up, red needs a look. Its menu opens the window and starts a backup, and it tells you when something goes wrong. Backups run in the background from when the computer starts, whether or not the window or the icon is there. One that was missed while the computer was off or asleep starts when it is back on.
 
-Then allow it to read your files: open **System Settings**, **Privacy & Security**, **Full Disk Access**, and add the two files that the installer names. Without this, a Mac hides folders such as Documents and Photos from it.
-
-Open `https://localhost:8443` on that computer, enter the setup code that the installer showed, and pair it as usual. It runs in the background from when the computer starts. A backup that was missed while it was off or asleep starts when it is back on.
-
-- The page can only be opened on the computer itself.
+- The window, and `https://localhost:8443` in a browser, only work on the computer itself.
+- Anyone who uses the computer can see whether backups are fine and start one. Everything else needs the password.
 - Use **Compact**, **Encrypted** or **cloud storage**. Normal dated folders are only for Linux clients.
 - On Windows, files that are in use are read from a snapshot of the disk, so open documents and mailboxes are included.
 - Restored files go to `C:\ProgramData\BackUpHub\targets\restored`, or `/Library/Application Support/BackUpHub/targets/restored` on a Mac. Only administrators can open that folder.
 - Away from home, install the normal Tailscale app on the computer. See [Remote clients](#remote-clients) for the server.
-- To update, run the same line again. To remove it, run `$env:BACKUPHUB_REMOVE=1` first on Windows, or end the Mac line in `sudo bash -s remove`.
-- The programs are not signed by Microsoft or Apple, so a virus scanner may ask about them.
+- To update, download the new installer and open it. The settings are kept.
+- To remove it, use **Installed apps** on Windows, or run `sudo bash /usr/local/backuphub/uninstall.sh` on a Mac. The backups and settings are kept.
 
 ### Server and client on one machine
 

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>BackUpHub</title>
+  <options customize="never" require-scripts="true" hostArchitectures="x86_64,arm64"/>
+  <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+  <volume-check><allowed-os-versions><os-version min="12.0"/></allowed-os-versions></volume-check>
+  <installation-check script="check()"/>
+  <script><![CDATA[
+function check() {
+  var apple = system.sysctl("hw.optional.arm64") == 1;
+  if (apple !== ("ARCH" === "arm64")) {
+    my.result.type = "Fatal";
+    my.result.title = "This is for another kind of Mac";
+    my.result.message = "This Mac needs " + (apple ? "BackUpHub-mac-apple.pkg" : "BackUpHub-mac-intel.pkg") + ". Nothing was changed.";
+    return false;
+  }
+  return true;
+}
+  ]]></script>
+  <choices-outline><line choice="all"/></choices-outline>
+  <choice id="all" title="BackUpHub"><pkg-ref id="io.github.jezzabronz.backuphub"/></choice>
+  <pkg-ref id="io.github.jezzabronz.backuphub" version="VERSION">part.pkg</pkg-ref>
+</installer-gui-script>
