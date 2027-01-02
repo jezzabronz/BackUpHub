@@ -223,7 +223,8 @@ def export(folder, root, paths, excludes, skip=(), docker=None, say=lambda text:
         state = {}
     found = []
     for path in find(root, paths, excludes, [*skip, folder]):
-        found.append((path[len(root):], "sqlite" + path[len(root):], path, None))
+        shown = native.shown(path)[len(root):]
+        found.append((shown, "sqlite" + shown, path, None))
     if docker:
         try:
             found += [(d["name"], f"docker/{d['name']}.sql", None, d) for d in docker.databases()]
@@ -257,7 +258,7 @@ def export(folder, root, paths, excludes, skip=(), docker=None, say=lambda text:
     for here, folders, files in os.walk(folder, topdown=False):
         for f in files:
             full = os.path.join(here, f)
-            if os.path.relpath(full, folder) not in wanted and full != notes:
+            if os.path.relpath(full, folder).replace(os.sep, "/") not in wanted and full != notes:
                 os.unlink(full)
         if here != folder and not os.listdir(here):
             os.rmdir(here)

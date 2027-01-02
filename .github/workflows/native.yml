@@ -27,7 +27,7 @@ jobs:
       - name: Test the packed program
         run: |
           curl -fsSL -o server.pack https://github.com/restic/rest-server/releases/download/v0.14.0/rest-server_0.14.0_${{ matrix.server }}
-          mkdir tools; if [ "$RUNNER_OS" = Windows ]; then 7z x -y -otools server.pack >/dev/null; else tar -xzf server.pack -C tools; fi
+          mkdir tools; if [ "$RUNNER_OS" = Windows ]; then 7z x -y -otools server.pack >/dev/null; else tar -xzf server.pack -C tools; chmod +x tools/*/rest-server; fi  # the Mac package comes without that
           export PATH="$PWD/$(dirname "$(find tools -name 'rest-server*' -type f | head -1)"):$PWD/build:$PATH"
           python -W ignore tests/native_check.py dist/backuphub/backuphub
       - name: Install it on Windows
