@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import ssl
 import threading
 import time
@@ -17,7 +18,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import copies, monitor, places, thin, tunnel
+from . import copies, databases, monitor, places, proof, thin, tunnel, unusual
 from .browser import Browser, guarded
 from .compact import END, PREFIX, Compact
 from .core import DB, restart
@@ -33,7 +34,7 @@ CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, pa
   schedule TEXT, schedule_set REAL, uid TEXT, convert TEXT);
 CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, job INTEGER, started REAL, finished REAL,
   status TEXT, snapshot TEXT, message TEXT);
-"""
+""" + unusual.SCHEMA
 
 
 class Auto(BaseModel):
@@ -45,12 +46,23 @@ class PairCode(BaseModel):
     recovery_key: str = Field(default="", max_length=200)
 
 
+class Pin(BaseModel):
+    snapshot: str = Field(max_length=64)
+    note: str = Field(default="", max_length=100)
+    keep: bool = True
+
+
+class DockerAccess(BaseModel):
+    docker: bool
+
+
 class Job(BaseModel):
     name: str = Field(min_length=1, max_length=60)
     kind: Literal["encrypted", "compact", "readable", "copies"]
     paths: list[str] = []  # not used by copies, which are of the server on this machine
     excludes: list[str] = []
     schedule: Schedule = Schedule()
+    databases: bool = False  # make safe copies of databases first
     unencrypt: bool = False  # when switching to readable, also convert the backups already made
 
 
@@ -65,7 +77,7 @@ def build(data, require, port, web_cert_path):
     browser = Browser()
     inside, outside = browser.inside, browser.outside
     db = DB(os.path.join(data, "client.db"), SCHEMA)
-    for column in {"uid", "convert"} - {c["name"] for c in db.q("PRAGMA table_info(jobs)")}:
+    for column in {"uid", "convert", "databases"} - {c["name"] for c in db.q("PRAGMA table_info(jobs)")}:
         db.q(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
     db.q("UPDATE jobs SET uid=lower(hex(randomblob(4))) WHERE uid IS NULL")
     db.q("UPDATE runs SET status='failed', finished=?, message='Interrupted by a restart' WHERE status='running'",
@@ -73,6 +85,8 @@ def build(data, require, port, web_cert_path):
     cert = os.path.join(data, "remote.crt")
     progress, busy = {}, threading.Lock()
     ui = APIRouter(prefix="/api", dependencies=[Depends(require)])
+
+    watch, docker = unusual.Watch(db), databases.Docker(browser.root)
 
     def target():
         s = db.get("server")
@@ -153,7 +167,7 @@ def build(data, require, port, web_cert_path):
             raise HTTPException(404, "No such job")
         j = rows[0]
         return {**j, "paths": json.loads(j["paths"]), "excludes": json.loads(j["excludes"]),
-                "schedule": json.loads(j["schedule"])}
+                "schedule": json.loads(j["schedule"]), "databases": bool(int(j["databases"] or 0))}
 
     def engine(j):
         if j["kind"] == "encrypted":
@@ -180,7 +194,7 @@ def build(data, require, port, web_cert_path):
         return {"id": j["id"], "name": j["name"], "kind": j["kind"],
                 "status": "running" if running else last.get("status", "never"), "failing": last.get("status") == "failed",
                 "overdue": overdue, "message": (last.get("message") or "")[:500], "last_run": last.get("finished"),
-                "last_success": good, "next": following and following.timestamp()}
+                "last_success": good, "proof": db.get("proof-" + j["uid"]), "next": following and following.timestamp()}
 
     def all_jobs():
         return [job_status(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")]
@@ -193,9 +207,16 @@ def build(data, require, port, web_cert_path):
         # The patterns are only for the server to suggest when someone there cleans up old backups. Those of encrypted jobs
         # stay here, because they can name files and folders that the server must not know about.
         more = {r["id"]: {"uid": r["uid"], "excludes": [] if r["kind"] == "encrypted" else json.loads(r["excludes"])} for r in db.q("SELECT id, uid, kind, excludes FROM jobs")}
+
+        def told(j):
+            """Problems with an encrypted job can name its files, which the server must not know."""
+            if j["kind"] != "encrypted":
+                return j
+            return {**j, "message": "See that machine's own page" if j["message"] else "",
+                    "proof": j["proof"] and {**j["proof"], "message": "" if j["proof"]["ok"] else "See that machine's own page"}}
         try:
             with on_server() as c:
-                r = c.post("/api/agent/report", json={"jobs": [{**j, **more[j["id"]]} for j in all_jobs() if j["id"] in more]}, timeout=10)
+                r = c.post("/api/agent/report", json={"jobs": [{**told(j), **more[j["id"]]} for j in all_jobs() if j["id"] in more]}, timeout=10)
             if r.status_code == 401:
                 contact.update(error="the server no longer accepts this machine", ok_at=0)
                 return
@@ -221,6 +242,10 @@ def build(data, require, port, web_cert_path):
     def status():
         jobs, s = all_jobs(), db.get("server")
         out = {"jobs": jobs, "problems": monitor.job_problems(jobs) + tailnet.problems(), "server": None, "storage": None}
+        for r in watch.waiting(""):
+            name = next((j["name"] for j in db.q("SELECT name, uid FROM jobs") if j["uid"] == r["src"]), None)
+            if name:
+                out["problems"].append(unusual.sentence(name, r) + ". Old encrypted backups are kept until you have looked. Open it under Jobs")
         if s:
             connected = time.time() - contact["ok_at"] <= monitor.CONTACT_GRACE
             out["server"] = {"address": s["host"], "connected": connected, "last_contact": contact["ok_at"] or None}
@@ -229,6 +254,7 @@ def build(data, require, port, web_cert_path):
             reply = contact["reply"]
             if reply:
                 out["storage"] = reply["storage"]
+                out["problems"] += [t + ". Look at it on the server's page" for t in reply.get("unusual", [])] + monitor.damaged(reply.get("damaged", 0), "the server's disk, in this machine's backups")
                 out["problems"] += (monitor.quota_problems(reply["storage"]) if reply["storage"].get("quota")
                                     else monitor.low_disk("Backup server storage", reply["storage"]))
                 if connected and not reply["store_running"]:
@@ -259,6 +285,54 @@ def build(data, require, port, web_cert_path):
         db.q("UPDATE jobs SET convert=NULL WHERE id=?", j["id"])
         return None
 
+    exports = os.path.join(data, "exports")
+
+    def save_databases(j, run, paths, skip):
+        """Returns (folders to back up as well, warnings). A database that cannot be copied does not hold up the backup."""
+        def say(text):
+            progress[run] = {"counting": False, "bytes_done": 0, "bytes_total": 0, "files_done": 0, "files_total": 0, "seconds_left": None, "percent": None, "current": [], "step": text}
+        folder = os.path.join(exports, j["uid"])
+        try:
+            say("Looking for databases")
+            n, warnings = databases.export(folder, browser.root, paths, j["excludes"], skip, docker if db.get("docker") else None, say)
+            found = places.seen_under(browser.root, folder)[:1]
+            if n and not found:
+                return [], [*warnings, "The safe copies of databases could not be added to this backup"]
+            return found if n else [], warnings
+        except Exception as e:
+            return [], [f"Databases were not copied safely: {e or type(e).__name__}"]
+        finally:
+            progress.pop(run, None)
+
+    def notice(j, summary):
+        """Compares an encrypted backup with the one before it. The server does this for the other kinds."""
+        total = summary.get("files_changed", 0) + summary.get("files_unmodified", 0)
+        now = {"files": total + summary.get("files_new", 0), "what": [j["paths"], j["excludes"], j["databases"]]}
+        last = db.get("files-" + j["uid"])
+        db.set("files-" + j["uid"], now)
+        if last and last["what"] == now["what"]:
+            watch.record("", j["uid"], summary["snapshot_id"], summary.get("files_changed", 0) + max(0, last["files"] - total), last["files"])
+
+    def prove(j, snapshot, run=None):
+        """A test restore of some files. What goes wrong is a problem of its own, and not of the backup that has just run."""
+        def say(n, of):
+            if run:
+                progress[run] = {"counting": False, "bytes_done": 0, "bytes_total": 0, "files_done": 0, "files_total": 0, "seconds_left": None,
+                                 "percent": None, "current": [], "step": f"Testing a restore, file {n} of {of}"}
+        try:
+            e = engine(j)
+            made = next(s["time"] for s in (e.listing(outside) if e.prefixed else e.listing()) if s["id"] == snapshot)
+            result = proof.run(e, snapshot, made, [browser.stored(e, p) for p in j["paths"]],
+                               lambda p: (p, outside(p)) if e.prefixed else (browser.root + p, p), on_progress=say)
+        except Exception as x:
+            result = {"ok": False, "files": 0, "compared": 0, "bytes": 0, "message": str(getattr(x, "detail", None) or x or type(x).__name__)[:500]}
+        db.set("proof-" + j["uid"], {**result, "at": time.time()})
+        return result
+
+    def proof_due(j):
+        last = db.get("proof-" + j["uid"])
+        return not last or not last["ok"] or time.time() - last["at"] > proof.EVERY
+
     def execute(j, run):
         snapshot, message = None, ""
 
@@ -285,6 +359,10 @@ def build(data, require, port, web_cert_path):
                 if contact["error"] and route.needed():
                     stopping.wait(4)  # Tailscale may be starting, or the server may have moved
                     check_in()
+            problems = []
+            if j["databases"] and j["kind"] != "copies":
+                more, problems = save_databases(j, run, paths, skip)
+                paths = [*paths, *more]
             if j["kind"] in ("encrypted", "compact"):
                 check_quota()
                 for wait in (6, 0):  # it may only be starting
@@ -299,6 +377,7 @@ def build(data, require, port, web_cert_path):
                     summary, warnings = engine(j).save(j["name"], browser.root, paths, j["excludes"], on_progress, skip)
                 else:
                     summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"], skip=skip, root=browser.root)
+                    notice(j, summary)
                 snapshot = summary["snapshot_id"]
             elif j["kind"] == "copies":
                 warnings = send_copies(run)
@@ -307,7 +386,10 @@ def build(data, require, port, web_cert_path):
                 problem = unencrypt(j, run)
                 snapshot, warnings = send_readable(j, paths, skip, lambda p: on_progress({**p, "current": [browser.root + f for f in p["current"]]}))
                 warnings = [problem, *warnings] if problem else warnings
+            warnings = [*problems, *warnings]
             status, message = ("warning" if warnings else "ok"), "\n".join(warnings[:50])
+            if snapshot and proof_due(j):
+                prove(j, snapshot, run)
             if j["kind"] == "encrypted" and db.get("thin_auto"):
                 delete_old(run)
         except Exception as e:
@@ -326,11 +408,14 @@ def build(data, require, port, web_cert_path):
         if r.status_code != 200:
             raise ResticError("Update BackUpHub on the server first" if r.status_code == 404 else r.json().get("detail", "The server refused"))
         listing = restic().listing(outside)
-        return r.json(), old_snapshots(listing, Keep(**r.json()["keep"])), len(listing)
+        marked = set(r.json().get("pins", []))
+        return r.json(), [i for i in old_snapshots(listing, Keep(**r.json()["keep"])) if i not in marked], len(listing)
 
     def delete_old(run=None):
         """Deletes the old encrypted backups that the server's settings no longer need. The key never leaves this machine."""
         try:
+            if run and watch.waiting(""):
+                return  # far more changed than usual, so nothing goes until someone has looked
             info, old, _ = old_backups()
             if not old or not info["keep"]["enabled"] or (info["next"] or 0) > time.time():
                 return
@@ -369,12 +454,50 @@ def build(data, require, port, web_cert_path):
     @ui.get("/client")
     def overview():
         s, now = db.get("server"), status()
-        return {"has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "can_compact": bool((contact["reply"] or {}).get("compact")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
+        return {"can_pin": bool((contact["reply"] or {}).get("pins")), "status": {j["id"]: j for j in now["jobs"]}, "unusual": [r["src"] for r in watch.waiting("")], "has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "can_compact": bool((contact["reply"] or {}).get("compact")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
                          for r in db.q("SELECT * FROM runs ORDER BY id DESC LIMIT 50")],
                 "recent": db.q("SELECT job, started, finished, status FROM runs WHERE started>? ORDER BY id DESC LIMIT 1500", time.time() - 14 * 86400)}
+
+    @ui.get("/client/databases")
+    def show_databases():
+        on, found, error = bool(db.get("docker")), [], ""
+        if on:
+            try:
+                found = [{"name": d["name"], "kind": d["kind"]} for d in docker.databases()]
+            except databases.DatabaseError as e:
+                error = str(e)
+        return {"docker": on, "available": docker.available(), "found": found, "error": error}
+
+    @ui.put("/client/databases")
+    def allow_docker(body: DockerAccess):
+        if body.docker and not docker.available():
+            raise HTTPException(409, "Docker was not found on this machine")
+        db.set("docker", body.docker)
+        return {"ok": True}
+
+    @ui.post("/client/jobs/{jid}/fine")
+    def fine(jid: int):
+        watch.fine("", job_row(jid)["uid"])
+        return {"ok": True}
+
+    @ui.post("/client/jobs/{jid}/prove")
+    def prove_now(jid: int):
+        """Tests a restore from the newest backup of this job."""
+        j = job_row(jid)
+        if j["kind"] == "copies":
+            raise HTTPException(400, "Test the jobs on the machines that the copies come from")
+        newest = next((s["id"] for s in guarded(snapshots_for, str(jid))), None)
+        if not newest:
+            raise HTTPException(409, "There is no backup to test yet")
+        if not busy.acquire(blocking=False):
+            raise HTTPException(409, "A backup is running. Try again when it is done")
+        try:
+            return prove(j, newest)
+        finally:
+            busy.release()
 
     thinning = []
 
@@ -528,9 +651,9 @@ def build(data, require, port, web_cert_path):
     @ui.post("/client/jobs")
     def add_job(body: Job):
         check(body)
-        return db.q("INSERT INTO jobs(name,kind,paths,excludes,schedule,schedule_set,uid) VALUES(?,?,?,?,?,?,?) RETURNING id",
+        return db.q("INSERT INTO jobs(name,kind,paths,excludes,schedule,schedule_set,uid,databases) VALUES(?,?,?,?,?,?,?,?) RETURNING id",
                     body.name, body.kind, json.dumps(body.paths), json.dumps(body.excludes),
-                    body.schedule.model_dump_json(), time.time(), secrets.token_hex(4))[0]
+                    body.schedule.model_dump_json(), time.time(), secrets.token_hex(4), int(body.databases))[0]
 
     @ui.put("/client/jobs/{jid}")
     def edit_job(jid: int, body: Job):
@@ -541,20 +664,23 @@ def build(data, require, port, web_cert_path):
             made = [r["snapshot"] for r in db.q("SELECT snapshot FROM runs WHERE job=? AND snapshot IS NOT NULL", jid)]
             waiting = json.dumps([m for m in made if re.fullmatch("[0-9a-f]{64}", m)]) if made else None
         since = old["schedule_set"] if body.schedule.model_dump() == old["schedule"] else time.time()
-        db.q("UPDATE jobs SET name=?, kind=?, paths=?, excludes=?, schedule=?, schedule_set=?, convert=? WHERE id=?", body.name, body.kind,
-             json.dumps(body.paths), json.dumps(body.excludes), body.schedule.model_dump_json(), since, waiting, jid)
+        db.q("UPDATE jobs SET name=?, kind=?, paths=?, excludes=?, schedule=?, schedule_set=?, convert=?, databases=? WHERE id=?", body.name, body.kind,
+             json.dumps(body.paths), json.dumps(body.excludes), body.schedule.model_dump_json(), since, waiting, int(body.databases), jid)
         return {"ok": True}
 
     @ui.delete("/client/jobs/{jid}")
     def delete_job(jid: int):
         """Forgets the job. Its backups stay on the server."""
-        job_row(jid)
+        uid = job_row(jid)["uid"]
         # Holding this means no backup can be running, or start while the job goes away.
         if not busy.acquire(blocking=False):
             raise HTTPException(409, "Wait for the running backup to finish first")
         try:
             db.q("DELETE FROM jobs WHERE id=?", jid)
             db.q("DELETE FROM runs WHERE job=?", jid)
+            shutil.rmtree(os.path.join(exports, uid), ignore_errors=True)
+            db.q("DELETE FROM changed WHERE src=?", uid)
+            db.q("DELETE FROM settings WHERE k IN (?,?)", "proof-" + uid, "files-" + uid)
         finally:
             busy.release()
         return {"ok": True}
@@ -599,7 +725,29 @@ def build(data, require, port, web_cert_path):
         return [{"id": r["snapshot"], "time": r["started"], "name": j["name"], "paths": j["paths"], "status": r["status"]}
                 for r in db.q("SELECT * FROM runs WHERE job=? AND snapshot IS NOT NULL ORDER BY id DESC", j["id"]) if r["snapshot"] in kept]
 
-    browser.attach(ui, "/client/sources/{src}", engine_for, snapshots_for)
+    def pin_source(src):
+        """How the server names these backups"""
+        if src == "remote":
+            return ""
+        if src.startswith("readable."):
+            return src.partition(".")[2]
+        j = job_row(int(src)) if src.isdecimal() else {"kind": "", "uid": ""}
+        return {"encrypted": "", "compact": PREFIX + j["uid"], "readable": j["uid"]}.get(j["kind"], "-")
+
+    def with_pins(src):
+        marked = (ask_server("/api/agent/pins") or {}).get(pin_source(src), {})
+        return [{**s, "pinned": marked.get(s["id"])} for s in snapshots_for(src)]
+
+    @ui.put("/client/sources/{src}/pin")
+    def pin(src: str, body: Pin):
+        with on_server() as c:
+            r = c.put("/api/agent/pins", json={"src": pin_source(src), **body.model_dump()})
+        if r.status_code != 200:
+            detail = r.json().get("detail") if r.status_code != 405 else None
+            raise HTTPException(r.status_code if r.status_code in (403, 404, 409) else 400, detail if isinstance(detail, str) else "Update BackUpHub on the server first")
+        return {"ok": True}
+
+    browser.attach(ui, "/client/sources/{src}", engine_for, with_pins)
 
     def scheduler():
         while not stopping.wait(5):

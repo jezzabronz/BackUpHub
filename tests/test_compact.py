@@ -1,5 +1,5 @@
 """Compact storage on the server: retention, trash can, cleaning up and moving from normal folders."""
-import datetime, os, subprocess, tempfile, time, unittest
+import datetime, os, subprocess, tempfile, threading, time, unittest
 from app import history, server
 from app.compact import END, Shelf, merge_trash
 from app.core import DB
@@ -40,6 +40,23 @@ class Compact(unittest.TestCase):
     def trash(self, uid=UID):
         e = self.shelf.job(CID, uid)
         return merge_trash(history.Differ().deleted(e, "x", e.listing(), str), e, {})
+
+    def test_waits_while_something_else_reads(self):
+        for age in (900, 0):
+            self.write("home/a", str(age))
+            self.backup(age)
+        repo = self.shelf.job(CID, UID)
+        # A backup that is being sent holds a lock for as long as it lasts.
+        other = subprocess.Popen([*repo.base, "backup", "--stdin", "--host", "x"], env=repo.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        self.addCleanup(other.wait)
+        locks = f"{self.shelf.path(CID)}/locks"
+        while not os.listdir(locks):
+            time.sleep(0.05)
+        threading.Timer(4, other.stdin.close).start()
+        started = time.time()
+        repo._run("check")
+        self.assertGreater(time.time() - started, 2)
+        self.assertEqual(self.shelf.tidy(CID, Keep()), 1)
 
     def test_paths_excludes_and_sharing(self):
         for n in ("cache/x", "keep/cache/y", "skip/z", "deep/a.log"):

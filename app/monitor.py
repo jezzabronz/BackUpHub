@@ -47,7 +47,14 @@ def job_problems(jobs, machine=""):
         elif j["overdue"]:
             last = time.strftime("%d %b %Y %H:%M", time.localtime(j["last_success"])) if j["last_success"] else "never"
             out.append(f"Backup {j['name']}{where} is overdue. Last good backup: {last}")
+        proof = j.get("proof")
+        if proof and not proof["ok"]:
+            out.append(f"The test restore of {j['name']}{where} failed: {proof['message'][:200]}")
     return out
+
+
+def damaged(n, where="the backup disk"):
+    return [f"{n} damaged file{'' if n == 1 else 's'} found on {where}. The disk may be failing"] if n else []
 
 
 def low_disk(name, d):

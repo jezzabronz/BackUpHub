@@ -8,7 +8,7 @@ function el(tag, props = {}, ...kids) {
   e.append(...kids.flat(3).filter(k => k !== null && k !== undefined && k !== false));
   return e;
 }
-function say(msg) { notice.textContent = msg || ""; notice.hidden = !msg; }
+function say(msg, how = "") { notice.textContent = msg || ""; notice.hidden = !msg; notice.className = how; }
 async function api(method, url, body) {
   const r = await fetch("/api" + url, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body && JSON.stringify(body) });
   const data = await r.json().catch(() => ({}));
@@ -302,6 +302,8 @@ async function serverPage() {
     if (c.encrypted) { const b = button("Browse", () => unlockPage(c)); b.setAttribute("aria-label", "Browse encrypted backups"); rows.push(line(el("div", {}, "Encrypted backups", soft("From every encrypted job")), "", amount("encrypted"), b)); }
     return el("section", { className: "client" }, el("h2", { textContent: c.name }), soft((c.revoked ? "No longer connected. Its backups are still here." : "Last heard from: " + brief(c.last_seen)) + (c.encrypted_only ? ". Only encrypted backups accepted" : "")),
       el("div", {}, c.used === null ? soft("Measuring the space it uses") : c.quota ? meter(c.used, c.quota) : soft(size(c.used) + " used, no quota")),
+      c.unusual.length > 0 && c.unusual.map(u => el("div", { className: "warning odd" }, u.text + ". This can be ransomware or a folder deleted by mistake, or nothing. Until you choose This is fine, no old backups of it are deleted.",
+        el("div", { className: "row" }, button("See what changed", () => browse(u.name + " from " + c.name, "/server/sources/" + c.id + "." + u.src, serverPage, packs({ compact: u.src.startsWith("compact-") }), null, "Back", true)), button("This is fine", async () => { await api("POST", "/server/sources/" + c.id + "." + u.src + "/fine"); fill(await api("GET", "/server")); })))),
       shareChart(c.parts, c.used === null ? "Measuring the space it uses" : ""),
       rows.length ? el("div", { className: "wide" }, el("table", { className: "list" }, el("tr", {}, ["Backup", "Last good", "Space", ""].map((textContent, i) => el("th", { textContent, className: i === 2 ? "number" : "" }))), rows)) : soft("No backups yet."),
       el("div", {}, c.undo && el("div", { className: "item" }, soft("It deleted old encrypted backups on " + when(c.undo) + ". They can be put back for " + s.undo_days + " days."), button("Put back deleted backups", async () => { if (confirm("Put back the encrypted backups that " + c.name + " deleted on " + when(c.undo) + "?")) { await api("POST", "/server/clients/" + c.id + "/undo"); fill(await api("GET", "/server")); } }))),
@@ -310,8 +312,19 @@ async function serverPage() {
         !c.revoked && button("Revoke", async () => { if (confirm("Cut off " + c.name + "? Its existing backups stay on the disk.")) { await api("DELETE", "/server/clients/" + c.id); fill(await api("GET", "/server")); } })));
   };
   let before = "";
+  const checks = card("Is the stored data still good?"), fillChecks = d => {
+    const done = d.clients.filter(c => c.scrub), bad = done.filter(c => c.scrub.damaged), now = d.scrub.now;
+    checks.replaceChildren(el("h2", { textContent: "Is the stored data still good?" }), soft("Disks can damage data without saying so. Everything here is read again about every " + d.scrub.days + " days, a little each day, and compared with what was stored. Encrypted backups are checked too, without their key."),
+      now ? el("div", { textContent: "Checking now: " + size(now.bytes) + " of " + size(now.of) }) : "",
+      ...done.map(c => el("div", { className: c.scrub.damaged ? "failed" : "ok" }, c.name + ": " + (c.scrub.damaged ? c.scrub.damaged + " damaged " + (c.scrub.damaged === 1 ? "file" : "files") : "no damage found") + ". Last checked " + brief(c.scrub.at) + ", " + size(c.scrub.bytes),
+        c.scrub.damaged ? el("details", {}, el("summary", { textContent: "Show them" }), el("div", { className: "scroll" }, c.scrub.paths.map(textContent => el("div", { textContent })))) : null)),
+      done.length || now ? "" : soft("Not checked yet. It starts by itself."),
+      bad.length ? para("Back up to another disk as soon as you can, because this one may be failing. The machine's own files are not affected, so a new job on a good disk makes a whole new backup.") : "",
+      el("div", { className: "row" }, button("Check everything now", async () => { if (!confirm("Read every backup on the disk now? On a big disk this takes hours. Backups go on as usual.")) return; await api("POST", "/server/scrub"); setTimeout(async () => fill(await api("GET", "/server")), 1500); })));
+  };
   const fill = d => {
     const now = JSON.stringify(d); if (now === before) return; before = now;  // so nothing moves under the pointer
+    fillChecks(d);
     const given = d.clients.filter(c => !c.revoked).reduce((n, c) => n + (c.quota || 0), 0), jobs = d.clients.filter(c => !c.revoked).flatMap(jobsOf), bad = jobs.filter(j => ["failed", "warning"].includes(worst(j))).length, here = d.clients.filter(c => !c.revoked);
     sharing.textContent = given ? "Quotas add up to " + size(given) + (given > d.disk_total ? ", which is more than this disk holds." : ".") : "";
     tiles.replaceChildren(tile("Clients", String(here.length), here.length ? "Connected to this server" : "Add one under Clients"), tile("Backup jobs", !jobs.length ? "None yet" : bad ? bad + " of " + jobs.length + " need a look" : "All " + jobs.length + " OK", "", bad ? "warning" : ""),
@@ -335,7 +348,7 @@ async function serverPage() {
       "Paste this into the client. It works once and expires in an hour."), "primary")), out)],
     ["storage", "Storage", card("Storage", s.storage.chosen && soft("Kept in " + s.storage.name),
       s.disk_total > 0 && meter(s.disk_total - s.disk_free, s.disk_total), sharing,
-      addr.node, el("div", { className: "row" }, button("Save address", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); await serverPage(); }))), graphs],
+      addr.node, el("div", { className: "row" }, button("Save address", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); await serverPage(); }))), checks, graphs],
     ["recovery", "Recovery", ...guideCards(s)],
     ["settings", "Settings", spread(await tailnetCard("server", serverPage), await monitorCard(true), roleCard(state))]], id => disk.shown(id === "explorer"));
   main.replaceChildren(tabs.bar,
@@ -911,7 +924,7 @@ function byJob(src, snaps, more, readable) {
   return [...jobs].map(([name, list]) => ({ id: encodeURIComponent(name || "unnamed"), name: name || "Unnamed", src, snaps: list, archives: ["zip", "tar"], more, note: (readable.includes(name) ? "Left from before this job was changed, " : "") + list.length + (list.length === 1 ? " backup" : " backups") }));
 }
 
-async function browse(title, src, back, archives, extra, leave = "Back") {
+async function browse(title, src, back, archives, extra, leave = "Back", changedFirst) {
   const snaps = await api("GET", src + "/snapshots"), targets = await api("GET", "/targets");
   clearInterval(timer);
   const { ask, result, askRestore, versions, poll, link, show, fileActions } = restorer(targets);
@@ -928,7 +941,17 @@ async function browse(title, src, back, archives, extra, leave = "Back") {
         return [button(n.dir ? "Restore this folder" : "Restore", () => askRestore(n.path, from), "primary"), n.type === "file" && [show(n, mates, this.at), link(from, n.path, "Download")],
           n.dir && archives.includes("tar") && link(from, n.path, "Download as TAR", "tar")];
       } }]);
-  pick.input.onchange = () => { ask.replaceChildren(); files.reload().catch(e => say(e.message)); };
+  // Backups that are never deleted, whatever the settings for old backups say.
+  const pinned = el("div", { className: "item" }), label = (s, i) => { const o = pick.input.options[i]; o.dataset.plain ??= o.textContent; o.textContent = o.dataset.plain + (s.pinned != null ? ", kept forever" + (s.pinned ? ": " + s.pinned : "") : ""); };
+  const showPin = () => {
+    const i = pick.input.selectedIndex, s = snaps[i], keep = async (on, note) => { await api("PUT", src + "/pin", { snapshot: s.id, keep: on, note }); s.pinned = on ? note : null; label(s, i); showPin(); };
+    if (!s || !("pinned" in s)) return;
+    pinned.replaceChildren(soft(s.pinned != null ? "This backup is kept forever" + (s.pinned ? ": " + s.pinned : "") + "." : "This backup is deleted one day, when newer ones take its place."),
+      s.pinned != null ? button("Stop keeping it", async () => { if (confirm("Let this backup be deleted when it is old? That can happen straight away.")) await keep(false, ""); })
+        : button("Keep forever", async () => { const note = prompt("Keep this backup forever. What is it for? (may be left empty)", ""); if (note !== null) await keep(true, note.trim().slice(0, 100)); }));
+  };
+  snaps.forEach(label); showPin();
+  pick.input.onchange = () => { ask.replaceChildren(); showPin(); files.reload().catch(e => say(e.message)); };
   // Recently changed files, folder by folder.
   const days = field("Changed in the last", {}, "select"), search = field("Find by name", { type: "search", placeholder: "report.txt" });
   const fresh = el("input", { type: "checkbox" }), changedHere = soft("/"), changed = el("div", { className: "files" }), note = soft("");
@@ -953,7 +976,7 @@ async function browse(title, src, back, archives, extra, leave = "Back") {
   }
   const again = () => openChanges(folder).catch(e => say(e.message));
   days.input.onchange = fresh.onchange = search.input.onchange = again;
-  const byDate = el("div", {}, ...pick.node, files.node);
+  const byDate = el("div", {}, ...pick.node, pinned, files.node);
   const byChange = el("div", { hidden: true }, ...days.node, ...search.node, el("label", { className: "check" }, fresh, "Also show new files"), note, changedHere, changed);
   const tabs = [["Browse by date", byDate], ["Recently changed files", byChange]].map(([text, view]) => button(text, async () => {
     byDate.hidden = view !== byDate; byChange.hidden = view !== byChange;
@@ -964,7 +987,7 @@ async function browse(title, src, back, archives, extra, leave = "Back") {
   tabs.forEach((t, i) => t.setAttribute("aria-pressed", !i));
   main.replaceChildren(card("Restore from " + title, el("div", { className: "row" }, button(leave, back), extra),
     ...(snaps.length ? [el("div", { className: "row" }, tabs), byDate, byChange, ask, result].flat() : [soft("There are no backups here yet.")])));
-  if (snaps.length) { await files.open(); await poll(); }
+  if (snaps.length) { await files.open(); if (changedFirst) tabs[1].click(); await poll(); }
 }
 
 function jobForm(j, clock, encryptedOnly, canCompact) {
@@ -982,10 +1005,12 @@ function jobForm(j, clock, encryptedOnly, canCompact) {
   const about = soft(""), explain = () => { convert.hidden = !(j.id && j.kind === "encrypted" && kind.input.value === "readable"); about.textContent = kind.input.value === "compact" ? "Takes the least space: files are compressed, and identical data is stored once. Anyone who can use the server can open them, and you can browse them there without a key. On the disk itself they are not normal files." + (j.id && j.kind === "readable" ? " Older backups stay in normal folders. You can move them on the server's page, under Clients, then Clean up." : "") : kind.input.value === "encrypted" ? "Nobody can read these files on the server's disk without your recovery key. Best for a server you do not fully control."
     : "Kept as normal dated folders, which can be opened without BackUpHub. A file that changes is stored whole again, and files are only compressed if the server's disk does that." + (!canCompact && !encryptedOnly ? " Update BackUpHub on the server to save space with Compact." : ""); };
   kind.input.onchange = explain; explain();
-  return { node: [...name.node, ...kind.node, about, convert, el("label", { textContent: "Files and folders" }), ...hostPicker(chosen), ...ex.node, ...sched.node, soft("If this machine is off at the set time, the backup starts when it is back on.")],
+  const safe = el("input", { type: "checkbox", checked: j.id ? !!j.databases : true });
+  return { node: [...name.node, ...kind.node, about, convert, el("label", { textContent: "Files and folders" }), ...hostPicker(chosen), ...ex.node,
+    el("label", { className: "check" }, safe, "Make safe copies of databases first"), soft("Copying a database while a program uses it can give a copy that does not open. This makes a proper copy of each SQLite database in these folders, and of databases in Docker if you allow that under Settings. The copies need room on this machine."), ...sched.node, soft("If this machine is off at the set time, the backup starts when it is back on.")],
     value() {
       if (!chosen.size) throw new Error("Add at least one file or folder");
-      return { name: name.input.value.trim(), kind: kind.input.value, paths: [...chosen], excludes: ex.input.value.split("\n").map(x => x.trim()).filter(Boolean), schedule: sched.value(), unencrypt: !convert.hidden && old.checked };
+      return { name: name.input.value.trim(), kind: kind.input.value, paths: [...chosen], excludes: ex.input.value.split("\n").map(x => x.trim()).filter(Boolean), schedule: sched.value(), databases: safe.checked, unencrypt: !convert.hidden && old.checked };
     } };
 }
 function editPage(j, clock, encryptedOnly, canCompact) {
@@ -1023,6 +1048,18 @@ function liveCard() {
     time.textContent = "Running for " + duration(r.elapsed) + (p && p.seconds_left ? ", about " + duration(p.seconds_left) + " left" : "");
     now.replaceChildren(...(p ? p.current : []).map(f => el("div", { textContent: f })));
   } };
+}
+
+const tested = t => t.files === 0 ? "There were no files to test." : t.files + (t.files === 1 ? " file was" : " files were") + " read back whole" + (t.compared ? ", and " + t.compared + (t.compared === 1 ? " was" : " were") + " the same as the original." : ". None could be compared, because the originals have changed since.");
+const proved = t => t ? t.ok ? el("div", { className: "soft", title: tested(t), textContent: "Restore tested " + brief(t.at) + ": " + t.files + (t.files === 1 ? " file" : " files") + " came back whole" }) : el("div", { className: "failed", textContent: "Test restore failed " + brief(t.at) + ": " + t.message }) : null;
+// Databases in Docker can only be copied by running a command in their containers, so that has to be allowed first.
+async function databaseCard() {
+  const d = await api("GET", "/client/databases"), again = async on => { await api("PUT", "/client/databases", { docker: on }); card0.replaceWith(await databaseCard()); };
+  const card0 = card("Databases in Docker", soft("SQLite databases are always copied safely, if the job says so. PostgreSQL, MySQL and MariaDB servers that run in Docker need a command run inside their container."),
+    d.docker ? [el("div", { className: d.error ? "failed" : "ok", textContent: d.error || (d.found.length ? "Copied before each backup of a job that makes safe copies:" : "Allowed, but no running database was found.") }), d.found.map(x => el("div", { textContent: x.name + ", " + x.kind }))]
+      : d.available ? para("BackUpHub only uses this to find and copy databases. But using Docker is as powerful as being the administrator of this machine, so a break-in to BackUpHub could do more harm.") : soft("Docker was not found on this machine."),
+    (d.available || d.docker) && el("div", { className: "row" }, button(d.docker ? "Stop using Docker" : "Allow BackUpHub to use Docker", () => again(!d.docker))));
+  return card0;
 }
 
 async function allBackups() {
@@ -1077,8 +1114,9 @@ async function clientPage() {
       const r = last[j.id];
       return el("div", { className: "job" }, el("div", {}, el("strong", { textContent: j.name }), soft((j.kind === "readable" ? "Readable, on the server: " : j.kind === "compact" ? "Compact, on the server: " : j.kind === "copies" ? "Newest backup of every job on this server" : j.kind === "encrypted" ? "Encrypted, on the server: " : "No longer supported: ") + j.paths.join(", "))),
         el("div", {}, describe(j.schedule), soft(j.next ? "Next: " + brief(j.next) : "")),
-        r ? el("div", { className: r.status, textContent: r.status === "running" ? "Running" : "Last run " + r.status + ", " + brief(r.finished) }) : soft("Never run"),
-        el("div", { className: "row" }, button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Browse and restore", () => j.kind === "copies" ? allBackups() : browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "readable" ? ["tar"] : ["zip", "tar"])), button("Edit", () => editPage(j, d.clock, d.encrypted_only, d.can_compact))));
+        el("div", {}, r ? el("div", { className: r.status, textContent: r.status === "running" ? "Running" : "Last run " + r.status + ", " + brief(r.finished) }) : soft("Never run"), proved((d.status[j.id] || {}).proof)),
+        d.unusual.includes(j.uid) && el("div", { className: "warning odd" }, "Far more files than usual changed. Choose Browse and restore, then Recently changed files, to see them. No old backups are deleted until you choose this.", el("div", { className: "row" }, button("This is fine", async () => { await api("POST", "/client/jobs/" + j.id + "/fine"); fill(await api("GET", "/client")); }))),
+        el("div", { className: "row" }, r && j.kind !== "copies" && button("Test a restore", async () => { say("Reading some files back. This can take two minutes.", "plain"); const t = await api("POST", "/client/jobs/" + j.id + "/prove"); fill(await api("GET", "/client")); t.ok ? say(tested(t), "good") : say("The test restore failed: " + t.message); }), button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Browse and restore", () => j.kind === "copies" ? allBackups() : browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "readable" ? ["tar"] : ["zip", "tar"])), button("Edit", () => editPage(j, d.clock, d.encrypted_only, d.can_compact))));
     }) : [soft("No backup jobs yet. Choose Add a job to make one.")]));
     runs.replaceChildren(d.runs.length ? el("table", { className: "list" }, el("tr", {}, ["Job", "Started", "Took", "Result"].map(textContent => el("th", { textContent }))), d.runs.map(r => el("tr", {}, el("td", {}, names[r.job] || "Job " + r.job, r.message && soft(r.message)), el("td", { textContent: brief(r.started) }), el("td", { textContent: r.finished ? duration(r.finished - r.started) : "" }), el("td", { className: r.status, textContent: r.status })))) : soft("Nothing has run yet."));
   };
@@ -1100,7 +1138,7 @@ async function clientPage() {
     ...(disk ? [["explorer", "Explorer", disk.node]] : []),
     ["jobs", "Jobs", card("Backup jobs", el("div", { className: "row top" }, button("Add a job", addPage, "primary"), s.server && button("Browse all backups", allBackups)), jobs), spread(s.server && s.jobs.some(j => j.kind === "encrypted") && oldCard(s), copyCard)],
     ["history", "History", card("History", el("div", { className: "wide" }, runs))],
-    ["settings", "Settings", spread(s.server && pairing, await tailnetCard("client", clientPage), await monitorCard(), roleCard(state))]], id => disk && disk.shown(id === "explorer"));
+    ["settings", "Settings", spread(s.server && pairing, await databaseCard(), await tailnetCard("client", clientPage), await monitorCard(), roleCard(state))]], id => disk && disk.shown(id === "explorer"));
   main.replaceChildren(tabs.bar, trouble, live.node, s.server ? "" : pairing, ...tabs.panels);
   tabs.start();
   if (s.server) measure().catch(() => {});

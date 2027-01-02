@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import certs, compact, convert, leaveout, monitor, thin, tunnel, usage
+from . import certs, compact, convert, leaveout, monitor, pins, scrub, thin, tunnel, unusual, usage
 from .tailnet import Tailnet
 from .browser import Browser, chunks, guarded
 from .core import DB, GUIDED, digest, restart
@@ -29,7 +29,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS invites(secret TEXT PRIMARY KEY, name TEXT, expires REAL, client TEXT);
 CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, name TEXT, pw_sha1 TEXT, token TEXT,
   created REAL, last_seen REAL, last_status TEXT, revoked INTEGER DEFAULT 0);
-""" + usage.SCHEMA + compact.SCHEMA
+""" + usage.SCHEMA + compact.SCHEMA + pins.SCHEMA + unusual.SCHEMA
 
 
 class Address(BaseModel):
@@ -67,6 +67,24 @@ class LeaveOut(BaseModel):
     go: bool = False
 
 
+class Pin(BaseModel):
+    snapshot: str = Field(pattern=r"^([0-9a-f]{64}|\d{4}-\d\d-\d\d_\d{6})$")
+    note: str = Field(default="", max_length=100)
+    keep: bool = True
+
+
+class AgentPin(Pin):
+    src: str = Field(default="", pattern=r"^((compact-)?[0-9a-f]{8})?$")  # "" for encrypted backups
+
+
+class Proof(BaseModel):
+    ok: bool
+    at: float
+    files: int = 0
+    compared: int = 0
+    message: str = Field(default="", max_length=1000)
+
+
 class JobStatus(BaseModel):
     id: int
     uid: str = Field(default="", max_length=20)
@@ -77,6 +95,7 @@ class JobStatus(BaseModel):
     failing: bool
     overdue: bool
     message: str = Field(default="", max_length=500)
+    proof: Proof | None = None
     last_run: float | None = None
     last_success: float | None = None
     next: float | None = None
@@ -206,9 +225,29 @@ def build(data, require, port, web_cert):
         r = db.q("SELECT keep FROM clients WHERE id=?", cid)
         return Keep(**json.loads(r[0]["keep"])) if r and r[0]["keep"] else Keep(enabled=False)
 
-    def removable(folder, keep):
+    kept, watch = pins.Pins(db), unusual.Watch(db)
+
+    def removable(cid, uid, folder, keep):
         store = Readable(folder)
-        return sorted(expired(store.times(), keep)), [IN_TRASH + d for d in store.old_trash(keep.longest)]
+        return sorted(expired(store.times(), keep) - set(kept.of(cid, uid))), [IN_TRASH + d for d in store.old_trash(keep.longest)]
+
+    def wanted(cid, uid):
+        """Whether the client still backs this file up. Files that were just left out of a job have not been lost."""
+        match = leaveout.matcher([x for j in jobs_of(cid) if j.get("uid") == uid for x in j.get("excludes", [])])
+
+        def still(path):
+            parts = path.strip("/").split("/")
+            return not any(match("/" + "/".join(parts[:i]), i < len(parts)) for i in range(1, len(parts) + 1))
+        return still
+
+    def look_for_unusual(cid, uid, folder):
+        store, still = Readable(folder), wanted(cid, uid)
+
+        def count(old, new):
+            changed = sum(what != "new" and still(path) for path, what in store.diff(old, new))
+            return changed, sum(len(files) for _, _, files in os.walk(store.path(old))) if changed >= unusual.FEW else 0
+        watch.look(cid, uid, store.snapshots(), count)
+        return bool(watch.waiting(cid, uid))
 
     def tidy(cid):
         keep = keep_for(cid)
@@ -218,15 +257,16 @@ def build(data, require, port, web_cert):
                 continue
             # Always before anything is removed, so that the last copy of a deleted file is never lost with it.
             Readable(folder).collect_trash()
-            if keep.enabled and not reading.get((cid, uid)) and not any(r["status"] == "running" for r in browser.restores):
-                backups, trash = removable(folder, keep)
+            hold = look_for_unusual(cid, uid, folder)
+            if keep.enabled and not hold and not reading.get((cid, uid)) and not any(r["status"] == "running" for r in browser.restores):
+                backups, trash = removable(cid, uid, folder, keep)
                 Readable(folder).remove([*backups, *trash])
                 if backups or trash:
                     print(f"Removed {len(backups)} old backups and {len(trash)} dates from the trash can in {folder}", flush=True)
             if not reading.get((cid, uid)):
                 Readable(folder).squeeze(space.closing.is_set)
 
-    shelf, shelf_busy = compact.Shelf(db, storage), threading.Lock()
+    shelf, shelf_busy = compact.Shelf(db, storage, kept.of), threading.Lock()
 
     def jobs_of(cid):
         """What the client last said about its jobs."""
@@ -243,7 +283,14 @@ def build(data, require, port, web_cert):
                 or not shelf_busy.acquire(blocking=False)):
             return
         try:
-            if n := shelf.tidy(cid, keep):
+            for uid, (made, compare) in shelf.changes(cid).items():
+                still = wanted(cid, uid)
+
+                def count(old, new, compare=compare, still=still):
+                    gone, files = compare(old, new)
+                    return sum(map(still, gone)), files
+                watch.look(cid, compact.PREFIX + uid, made, count)
+            if n := shelf.tidy(cid, keep, {r["src"].removeprefix(compact.PREFIX) for r in watch.waiting(cid) if r["src"].startswith(compact.PREFIX)}):
                 print(f"Removed {n} old compact backups of {cid}", flush=True)
         except Exception as e:  # must not hold up the other storage
             print(f"Could not tidy the compact backups of {cid}: {e}", flush=True)
@@ -256,6 +303,32 @@ def build(data, require, port, web_cert):
             copy, made = thin.safety_copy(storage, c["id"])
             if copy and c["id"] not in deleting.open and time.time() - made > thin.SAFE_DAYS * 86400:
                 shutil.rmtree(copy)
+
+    scrubber = scrub.Scrub(db, data, storage, readable_jobs)
+
+    def scrubbing():
+        wait = float(os.environ.get("HUB_SCRUB_WAIT", "600"))  # a machine that has just started has enough to do
+        while not scrubber.closing.wait(wait):
+            try:
+                if place.ok():
+                    scrubber.daily([c["id"] for c in db.q("SELECT id FROM clients")])
+            except Exception as e:
+                print(f"Could not check the backup disk: {e!r}", flush=True)
+    threading.Thread(target=scrubbing, daemon=True).start()
+
+    def name_of(cid, src):
+        names = {i: n for i, n, _ in readable_jobs(cid)} | {compact.PREFIX + j["uid"]: j["name"] for j in shelf.jobs(cid)}
+        return names.get(src, "a job")
+
+    def strange(cid):
+        """Backups with far more changes than usual that nobody has looked at, the newest of each job"""
+        rows = {}
+        for r in watch.waiting(cid):
+            rows.setdefault(r["src"], r)
+        return [{"src": src, "name": name_of(cid, src), "text": unusual.sentence(name_of(cid, src), r), "at": r["at"]} for src, r in rows.items()]
+
+    def damage(cid):
+        return (scrubber.last(cid) or {}).get("damaged", 0)
 
     space = usage.Usage(db, storage, readable_jobs, enforce, tidy, shelf)
     space.ready, space.hourly = place.ok, hourly
@@ -300,7 +373,44 @@ def build(data, require, port, web_cert):
                 unlocked.pop(k, None)
     require.signed_out.append(lock_all)
 
-    browser.attach(ui, "/server/sources/{src}", engine_for, lambda src: engine_for(src).listing(*([] if "." in src else [browser.outside])))
+    def snapshots_for(src):
+        cid, _, job = src.partition(".")
+        marked = kept.of(cid, job)
+        return [{**s, "pinned": marked.get(s["id"])} for s in engine_for(src).listing(*([] if job else [browser.outside]))]
+
+    browser.attach(ui, "/server/sources/{src}", engine_for, snapshots_for)
+
+    def set_pin(cid, src, body):
+        if not body.keep:
+            kept.remove(cid, src, body.snapshot)
+        elif not kept.add(cid, src, body.snapshot, body.note.strip()):
+            raise HTTPException(409, f"Only {pins.MOST} backups of one machine can be kept for ever")
+        space.request(cid)
+        return {"ok": True}
+
+    @ui.put("/server/sources/{src}/pin")
+    def pin(src: str, body: Pin):
+        """Keeps one backup whatever the settings for old backups say."""
+        cid, _, job = src.partition(".")
+        if body.keep and body.snapshot not in {s["id"] for s in guarded(snapshots_for, src)}:
+            raise HTTPException(404, "That backup is no longer there")
+        return set_pin(cid, job, body)
+
+    @ui.post("/server/sources/{src}/fine")
+    def fine(src: str):
+        """Someone has looked at an unusual backup, so old ones may be deleted again."""
+        cid, _, job = src.partition(".")
+        watch.fine(cid, job)
+        space.request(cid)
+        return {"ok": True}
+
+    @ui.post("/server/scrub")
+    def scrub_now():
+        ready()
+        if scrubber.busy.locked():
+            raise HTTPException(409, "The disk is being checked already")
+        threading.Thread(target=scrubber.daily, args=([c["id"] for c in db.q("SELECT id FROM clients")], True), daemon=True).start()
+        return {"ok": True}
 
     def adopt_unknown():
         """List backups found on the disk even if this server's own database was lost."""
@@ -349,9 +459,9 @@ def build(data, require, port, web_cert):
         for c in db.q("SELECT id FROM clients WHERE encrypted_bytes IS NULL"):
             space.request(c["id"])
         d = monitor.disk(storage, 100)
-        return {"address": db.get("address"), "store_running": store.running(), "disk_total": d["total"], "disk_free": d["free"],
+        return {"scrub": {"now": scrubber.now, "busy": scrubber.busy.locked(), "days": scrub.DAYS}, "address": db.get("address"), "store_running": store.running(), "disk_total": d["total"], "disk_free": d["free"],
                 "storage": {"chosen": bool(place.saved), "name": place.shown(storage) if place.saved else None, "problem": place.problem()}, "undo_days": thin.SAFE_DAYS,
-                "clients": [{**c, "undo": thin.safety_copy(storage, c["id"])[1], "used": space.used(c["id"]), "parts": space.parts(c["id"]), "encrypted": os.path.isfile(os.path.join(storage, c["id"], "config")),
+                "clients": [{**c, "unusual": strange(c["id"]), "scrub": scrubber.last(c["id"]), "undo": thin.safety_copy(storage, c["id"])[1], "used": space.used(c["id"]), "parts": space.parts(c["id"]), "encrypted": os.path.isfile(os.path.join(storage, c["id"], "config")),
                              "readable": [{"id": i, "name": n, "compact": False} for i, n, _ in readable_jobs(c["id"])]
                              + [{"id": compact.PREFIX + j["uid"], "name": j["name"], "compact": True} for j in shelf.jobs(c["id"])]}
                             for c in db.q("SELECT id,name,created,last_seen,last_status,revoked,quota,encrypted_only FROM clients ORDER BY name")]}
@@ -368,7 +478,7 @@ def build(data, require, port, web_cert):
         out = []
         for uid, name, folder in readable_jobs(cid):
             Readable(folder).collect_trash() if (cid, uid) not in converting else None
-            backups, trash = removable(folder, body)
+            backups, trash = removable(cid, uid, folder, body)
             out.append({"name": name, "total": len(Readable(folder).snapshots()), "backups": backups, "trash": len(trash)})
         if shelf.exists(cid):
             out += [{"name": j["name"], "total": j["total"], "backups": [j["times"][b].strftime(STAMP) for b in j["backups"]], "trash": len(j["trash"])}
@@ -431,6 +541,9 @@ def build(data, require, port, web_cert):
         def work(say):
             if isinstance(engine, compact.Compact):
                 result = shelf.leave_out(cid, engine.uid, patterns, body.go, say)
+                names = result.pop("renamed", {})
+                kept.renamed(cid, uid, names)
+                watch.renamed(cid, uid, names)
             else:
                 engine.collect_trash()
                 result = engine.leave_out(patterns, body.go, say)
@@ -452,7 +565,11 @@ def build(data, require, port, web_cert):
         def work(say):
             store = Readable(folder)
             store.collect_trash()
-            return {"copied": shelf.convert(cid, uid, name, store, say)}
+            copied, marked = shelf.convert(cid, uid, name, store, say), kept.of(cid, uid)
+            for s in shelf.job(cid, uid).listing() if marked else []:
+                if (date := time.strftime(STAMP, time.localtime(s["time"]))) in marked:
+                    kept.add(cid, compact.PREFIX + uid, s["id"], marked[date])
+            return {"copied": copied}
         return task(src, "Copying normal folders to compact storage", work)
 
     @ui.post("/server/sources/{src}/delete-folders")
@@ -486,7 +603,8 @@ def build(data, require, port, web_cert):
     def old_encrypted(cid: str):
         """Encrypted backups that the same settings would delete. The server has no key, so someone must do it by hand."""
         client_row(cid)
-        return old_snapshots(guarded(engine_for(cid).listing, browser.outside), keep_for(cid))
+        marked = kept.of(cid, "")
+        return [i for i in old_snapshots(guarded(engine_for(cid).listing, browser.outside), keep_for(cid)) if i not in marked]
 
     @ui.post("/server/clients/{cid}/undo")
     def undo(cid: str):
@@ -708,6 +826,25 @@ def build(data, require, port, web_cert):
         guarded(shelf.ready, client["id"])
         return {"ok": True}
 
+    @public.get("/pins")
+    def own_pins(request: Request):
+        cid = agent(request)["id"]
+        out = {}
+        for r in db.q("SELECT src, snapshot, note FROM pins WHERE client=?", cid):
+            out.setdefault(r["src"], {})[r["snapshot"]] = r["note"]
+        return out
+
+    @public.put("/pins")
+    def own_pin(body: AgentPin, request: Request):
+        """A client may keep a backup, but only let go of encrypted ones, which it can delete by itself in any case."""
+        cid = agent(request)["id"]
+        if not body.keep and body.src:
+            raise HTTPException(403, "For safety, this can only be undone on the server's page")
+        if body.keep and not (os.path.isfile(os.path.join(storage, cid, "snapshots", body.snapshot)) if not body.src
+                              else body.snapshot in {s["id"] for s in guarded(engine_for(f"{cid}.{body.src}").listing)}):
+            raise HTTPException(404, "That backup is no longer there")
+        return set_pin(cid, body.src, body)
+
     @public.get("/usage")
     def own_usage(request: Request):
         return space.history(agent(request)["id"])
@@ -721,7 +858,7 @@ def build(data, require, port, web_cert):
         """What the client needs to know before it deletes its old encrypted backups."""
         cid = agent(request)["id"]
         made = thin.safety_copy(storage, cid)[1]
-        return {"keep": keep_for(cid).model_dump(), "next": made and made + thin.SAFE_DAYS * 86400, "days": thin.SAFE_DAYS}
+        return {"keep": keep_for(cid).model_dump(), "next": made and made + thin.SAFE_DAYS * 86400, "days": thin.SAFE_DAYS, "pins": list(kept.of(cid, ""))}
 
     @public.post("/thin/start")
     def start_thinning(request: Request):
@@ -764,7 +901,8 @@ def build(data, require, port, web_cert):
             measured[cid] = runs
             space.request(cid)
         return {"storage": space.storage_for(cid) or monitor.disk(storage, db.get("storage_warn")), "used": space.used(cid),
-                "tail": tailnet.address, "store_running": store.running(), "encrypted_only": bool(rows[0]["encrypted_only"]), "compact": True}
+                "tail": tailnet.address, "store_running": store.running(), "encrypted_only": bool(rows[0]["encrypted_only"]), "compact": True, "pins": True,
+                "unusual": [s["text"] for s in strange(cid)], "damaged": damage(cid)}
 
     started = time.time()
 
@@ -784,9 +922,11 @@ def build(data, require, port, web_cert):
             if not connected:
                 problems.append(f"{c['name']} has stopped checking in")
             problems += monitor.job_problems(jobs, c["name"])
+            problems += [f"{c['name']}: {s['text']}. Old backups of it are kept until you have looked" for s in strange(c["id"])]
+            problems += monitor.damaged(damage(c["id"]), f"the backup disk, in backups of {c['name']}")
             quota = space.storage_for(c["id"])
             problems += monitor.quota_problems(quota, f"{c['name']}'s quota")
             clients.append({"id": c["id"], "storage": quota, "name": c["name"], "connected": connected, "last_seen": c["last_seen"], "jobs": jobs})
         return {"problems": problems, "storage": d, "clients": clients}
 
-    return [ui, public, tailnet.router(require), *monitor.routers(db, require, "server", port, web_cert, status)], lambda: (tailnet.close(), space.close(), deleting.close(), store.close())
+    return [ui, public, tailnet.router(require), *monitor.routers(db, require, "server", port, web_cert, status)], lambda: (tailnet.close(), scrubber.close(), space.close(), deleting.close(), store.close())
