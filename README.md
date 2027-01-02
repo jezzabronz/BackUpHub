@@ -13,7 +13,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Schedules**, set per job in the browser.
 - **Live progress**: a progress bar and the file being backed up right now.
 - **Browse and restore from either machine**, as normal files and folders in the **Explorer** tab. Photos, videos, PDFs and text open in the page, with arrows to the next one. Text that has an older version can be compared with it, line by line. If the client dies, the server's page has a full recovery guide.
-- **Apps for Windows and Intel Macs**, with a normal installer, a tray icon and their own window. No Docker needed. Newer Macs are coming later.
+- **Apps for Windows and Mac**, with a normal installer, a tray icon and their own window. No Docker needed.
 - **Whole-machine restore** of a Linux machine onto an empty disk, from a USB stick.
 - **Remote clients**: back up from another network through Tailscale, built in, with no router ports to open.
 - **Servers can back up to other servers**, and one machine can be a server and a client at once.
@@ -262,14 +262,12 @@ The server still needs an address under **Storage**, even if every client is rem
 
 ### Windows and Mac
 
-A Windows PC or a Mac with an Intel chip can be a client, without Docker. The server still has to run on Linux.
-
-**Macs with an Apple chip (M1 and later) do not work yet.** That version is written but has not passed its tests. To see which chip yours has, open the Apple menu and **About This Mac**.
+A Windows PC or a Mac can be a client, without Docker. The server still has to run on Linux.
 
 Download the installer from the [newest release](https://github.com/jezzabronz/BackUpHub/releases/latest) and open it:
 
 - **Windows 10 or 11:** `BackUpHub-Setup.exe`. Windows may say that it protected your PC, as the program is not signed. Choose **More info**, then **Run anyway**.
-- **Mac with an Intel chip:** `BackUpHub-mac-intel.pkg`. macOS blocks it at first, as it is not signed. Open **System Settings**, **Privacy & Security**, and choose **Open Anyway**.
+- **Mac:** `BackUpHub-mac-apple.pkg` for one with an Apple chip (M1 and later), or `BackUpHub-mac-intel.pkg`. To see which chip yours has, open the Apple menu and **About This Mac**. macOS blocks it at first, as it is not signed. Open **System Settings**, **Privacy & Security**, and choose **Open Anyway**.
 
 BackUpHub opens in its own window with the setup code filled in. Choose a password, and pair it as usual.
 

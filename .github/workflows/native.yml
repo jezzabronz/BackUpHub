@@ -3,7 +3,6 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-  workflow_dispatch:  # tests the client for newer Macs, which is not released yet: GitHub rarely has such a Mac free
 permissions:
   contents: read
 jobs:
@@ -11,14 +10,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: >-
-          ${{ fromJSON(github.event_name == 'workflow_dispatch'
-          && '[{"os": "macos-15", "server": "darwin_arm64.tar.gz"}]'
-          || '[{"os": "windows-latest", "server": "windows_amd64.zip"}, {"os": "macos-15-intel", "server": "darwin_amd64.tar.gz"}]') }}
+        include:
+          - {os: windows-latest, server: windows_amd64.zip, files: files-windows}
+          - {os: macos-15-intel, server: darwin_amd64.tar.gz, files: files-mac}
     runs-on: ${{ matrix.os }}
     defaults: {run: {shell: bash}}
     env: {PYTHONUTF8: "1"}
-    steps:
+    steps: &client
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
@@ -43,16 +41,24 @@ jobs:
         if: always()
         with: {name: "screens-${{ matrix.os }}", path: "screens", retention-days: 7}
       - uses: actions/upload-artifact@v4
-        with: {name: "${{ matrix.os }}", path: "dist/BackUpHub-*.*", retention-days: 7}
+        with: {name: "${{ matrix.files }}", path: "dist/BackUpHub-*.*", retention-days: 7}
+  apple:  # by itself, as GitHub often has no such Mac free, and the others should not wait for it
+    strategy:
+      matrix:
+        include:
+          - {os: macos-15, server: darwin_arm64.tar.gz, files: apple}
+    runs-on: ${{ matrix.os }}
+    defaults: {run: {shell: bash}}
+    env: {PYTHONUTF8: "1"}
+    steps: *client
   rescue:
-    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86 ovmf && sudo chmod 666 /dev/kvm
       - run: docker build -q -t backuphub:dev . && tests/rescue.sh
       - uses: actions/upload-artifact@v4
-        with: {name: rescue, path: dist/backuphub-rescue.iso, retention-days: 7, compression-level: 0}
+        with: {name: files-rescue, path: dist/backuphub-rescue.iso, retention-days: 7, compression-level: 0}
   release:
     needs: [build, rescue]
     if: github.event_name == 'push'
@@ -60,6 +66,16 @@ jobs:
     permissions: {contents: write}
     steps:
       - uses: actions/download-artifact@v4
-        with: {path: out, merge-multiple: true}
+        with: {path: out, pattern: "files-*", merge-multiple: true}
       - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "${GITHUB_REF_NAME#v}" --generate-notes out/* || gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber out/*
+        env: {GH_TOKEN: "${{ github.token }}"}
+  release-apple:
+    needs: [apple, release]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions: {contents: write}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {path: out, name: apple}
+      - run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber out/*
         env: {GH_TOKEN: "${{ github.token }}"}

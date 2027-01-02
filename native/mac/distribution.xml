@@ -7,10 +7,11 @@
   <installation-check script="check()"/>
   <script><![CDATA[
 function check() {
-  if ("ARCH" === "x86_64" && system.sysctl("hw.optional.arm64") == 1) {
+  var apple = system.sysctl("hw.optional.arm64") == 1;
+  if (apple !== ("ARCH" === "arm64")) {
     my.result.type = "Fatal";
-    my.result.title = "This Mac is not supported yet";
-    my.result.message = "BackUpHub is not ready for Macs with an Apple chip (M1 and later) yet. Nothing was changed.";
+    my.result.title = "This is for another kind of Mac";
+    my.result.message = "This Mac needs " + (apple ? "BackUpHub-mac-apple.pkg" : "BackUpHub-mac-intel.pkg") + ". Nothing was changed.";
     return false;
   }
   return true;
