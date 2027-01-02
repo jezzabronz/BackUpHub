@@ -13,7 +13,7 @@ from argon2.exceptions import VerifyMismatchError
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from . import __version__
+from . import __version__, twostep
 
 SESSION_SECONDS = 12 * 3600
 # When a server and a client share a machine. Browsers share cookies between ports, so each needs its own name.
@@ -83,6 +83,18 @@ class Setup(BaseModel):
 
 class Login(BaseModel):
     password: str = Field(max_length=256)
+    code: str = Field(default="", max_length=40)
+
+
+class Password(BaseModel):
+    password: str = Field(max_length=256)
+
+
+class Code(BaseModel):
+    code: str = Field(max_length=40)
+
+
+NEED_CODE = "Enter the code from your authenticator app"
 
 
 def auth_router(db, data, role):
@@ -96,12 +108,14 @@ def auth_router(db, data, role):
             f.write(code)
         print(f"First-time setup code{f' for the {role} page' if OTHER_PORT else ''}: {code}", flush=True)
 
-    def guard(check):
+    def guard(check, done=lambda: True):
         with lock:
             if time.time() < state["until"]:
                 raise HTTPException(429, "Too many attempts. Try again shortly.")
             if check():
-                state["failures"] = 0
+                # A right password without the code says nothing about who it is, so earlier wrong tries still count.
+                if done():
+                    state["failures"] = 0
                 return
             state["failures"] += 1
             if state["failures"] >= 5:
@@ -151,16 +165,40 @@ def auth_router(db, data, role):
         start_session(response)
         return {"ok": True}
 
+    def right_password(text):
+        try:
+            return ph.verify(db.get("password") or "", text)
+        except VerifyMismatchError:
+            return False
+        except Exception:
+            return False
+
+    def right_code(text):
+        """A code from the app, or one of the spare ones. Each works once."""
+        t = db.get("twostep")
+        if step := twostep.matching(t["secret"], text, t["used"]):
+            db.set("twostep", {**t, "used": step})
+            return True
+        mine = digest(text.strip().lower())
+        if mine in t["spare"]:
+            db.set("twostep", {**t, "spare": [s for s in t["spare"] if s != mine]})
+            return True
+        return False
+
     @r.post("/login")
     def login(body: Login, response: Response):
+        asking = []
+
         def check():
-            try:
-                return ph.verify(db.get("password") or "", body.password)
-            except VerifyMismatchError:
+            if not right_password(body.password):
                 return False
-            except Exception:
-                return False
-        guard(check)
+            if db.get("twostep") and not body.code.strip():
+                asking.append(True)
+                return True
+            return not db.get("twostep") or right_code(body.code)
+        guard(check, lambda: not asking)
+        if asking:
+            raise HTTPException(428, NEED_CODE)
         start_session(response)
         return {"ok": True}
 
@@ -172,6 +210,41 @@ def auth_router(db, data, role):
             tell(ended)
         response.delete_cookie(COOKIE)
         response.delete_cookie("sid")
+        return {"ok": True}
+
+    @r.get("/two-step", dependencies=[Depends(require)])
+    def show_two_step():
+        t = db.get("twostep")
+        return {"on": bool(t), "spare": len(t["spare"]) if t else 0}
+
+    @r.post("/two-step/start", dependencies=[Depends(require)])
+    def start_two_step(body: Password):
+        """Makes a new secret, which only counts once a code made from it has been entered."""
+        guard(lambda: right_password(body.password))
+        if db.get("twostep"):
+            raise HTTPException(409, "Two-step sign-in is on already")
+        state["secret"] = twostep.new_secret()
+        return {"secret": state["secret"], "picture": twostep.picture(twostep.address(state["secret"], f"{os.environ.get('HUB_NAME') or 'this machine'} ({role})"))}
+
+    @r.post("/two-step/finish", dependencies=[Depends(require)])
+    def finish_two_step(body: Code, request: Request):
+        if not state.get("secret"):
+            raise HTTPException(409, "Start again")
+        step = twostep.matching(state["secret"], body.code)
+        if not step:
+            raise HTTPException(400, "That code is not right. Check that the clocks of this machine and your phone are right")
+        spare = twostep.spare_codes()
+        db.set("twostep", {"secret": state.pop("secret"), "used": step, "spare": [digest(s) for s in spare]})
+        # Whoever signed in with only the password has to do it again.
+        db.q("DELETE FROM sessions WHERE id!=?", digest(session(request)))
+        return {"spare": spare}
+
+    @r.post("/two-step/off", dependencies=[Depends(require)])
+    def stop_two_step(body: Login):
+        if not db.get("twostep"):
+            return {"ok": True}
+        guard(lambda: right_password(body.password) and right_code(body.code))
+        db.q("DELETE FROM settings WHERE k='twostep'")
         return {"ok": True}
 
     return r, require

@@ -2,7 +2,7 @@
 # To change anything here, put a line such as HUB_PORT=9443 in a file called .env beside this one (see the README).
 services:
   backuphub:
-    image: ghcr.io/jezzabronz/backuphub:latest
+    image: ghcr.io/jezzabronz/backuphub:${BACKUPHUB_VERSION:-latest}
     container_name: backuphub
     restart: unless-stopped
     environment:

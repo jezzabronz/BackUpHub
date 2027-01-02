@@ -11,13 +11,17 @@ import ssl
 import threading
 import time
 
+from .speed import Bucket
+
 # The first contact between two machines on a tailnet can take several seconds to set up.
 PROBE_SECONDS, REMEMBER_SECONDS = {"direct": 4, "tailscale": 15}, 300
 
 
 class Route:
-    def __init__(self, server, tailnet):
-        """server() gives {host, port, store_port, tail, fingerprint}, or None when not paired."""
+    def __init__(self, server, tailnet, limit=lambda: None):
+        """server() gives {host, port, store_port, tail, fingerprint}, or None when not paired. limit() is how
+        many bytes a second may be sent now, or None."""
+        self.bucket, self.limited = Bucket(limit), lambda: False
         self.server, self.tailnet = server, tailnet
         self.trial = None  # a server that is being paired with
         self.via, self.found_at, self.lock = None, 0, threading.Lock()
@@ -32,7 +36,7 @@ class Route:
 
     def url(self):
         """Where programs should send their requests to this server, or None to connect by themselves."""
-        if not self.needed():
+        if not self.needed() and not (self.target() and self.limited()):
             return None
         with self.lock:
             if not self.proxy:
@@ -75,6 +79,8 @@ class Route:
 
     def open(self, port):
         t = self.target()
+        if not self.needed():  # only here to be slowed down
+            return self._connect(t, "direct", port, 10)
         for fresh in (False, True):
             if fresh or time.time() - self.found_at > REMEMBER_SECONDS:
                 self.via, self.found_at = None, 0
@@ -108,14 +114,19 @@ class Route:
                     self.request.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
                     other = threading.Thread(target=pump, args=(far, self.request), daemon=True)
                     other.start()
-                    pump(self.request, far)
+                    if route.limited():
+                        # Or a few seconds' worth would wait in here, and the other side would seem to be gone.
+                        far.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+                        self.request.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 131072)
+                    pump(self.request, far, route.bucket.take)
                     other.join()
         return Handler
 
 
-def pump(a, b):
+def pump(a, b, wait=lambda n: None):
     try:
-        while data := a.recv(262144):
+        while data := a.recv(65536):
+            wait(len(data))
             b.sendall(data)
         b.shutdown(socket.SHUT_WR)
     except OSError:

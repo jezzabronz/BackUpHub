@@ -55,7 +55,7 @@ class Browser:
         self.root = os.environ.get("HUB_HOST_ROOT", "/host").rstrip("/")
         self.targets_root = os.environ.get("HUB_TARGETS", "/targets")
         self.restores, self.lock = [], threading.Lock()
-        self.differ, self.binned = history.Differ(), {}
+        self.differ, self.names, self.binned = history.Differ(), history.Names(), {}
 
     def inside(self, path):
         """Turn a path as seen on the backed-up machine into the stored path."""
@@ -96,6 +96,28 @@ class Browser:
             raise HTTPException(409, "That folder already has files in it. Choose a new or empty one.")
         return dest, "/".join([body.target, *parts])
 
+    def find(self, e, src, snapshots, q):
+        """Every file that was ever in these backups and has all the words of q in its path"""
+        words = q.split()
+        if not words:
+            raise HTTPException(422, "Type a part of the name")
+        if hasattr(e, "search"):
+            return guarded(e.search, words)
+        show, newest, names = self.outside if e.prefixed else str, {}, {}
+        for s in sorted(snapshots, key=lambda s: s["time"]):
+            newest[s["name"], tuple(s["paths"])] = s["id"]
+        for i in newest.values():
+            names.update((show(p), i) for p in guarded(self.names.of, e, src, i))
+        gone = guarded(self.differ.deleted, e, src, snapshots, show)
+        if hasattr(e, "binned"):
+            gone = guarded(merge_trash, gone, e, self.binned)
+        if hasattr(e, "binned_names"):
+            gone = {**e.binned_names(), **gone}
+        found = history.found(names, gone, words)
+        for f in found["files"]:
+            f["view"] = view.kind(f["name"])
+        return found
+
     def attach(self, r, prefix, engine_for, snapshots_for):
         """prefix must contain {src}, which engine_for turns into a storage engine."""
         @r.get("/targets")
@@ -118,6 +140,10 @@ class Browser:
             found, compared = guarded(self.differ.changes, e, src, guarded(snapshots_for, src), time.time() - days * 86400,
                                       self.outside if e.prefixed else str)
             return {**history.folder(found, path, new, search.strip()), "compared": compared}
+
+        @r.get(prefix + "/search")
+        def search(src: str, q: str = Query(max_length=200)):
+            return self.find(engine_for(src), src, guarded(snapshots_for, src), q)
 
         @r.get(prefix + "/trash")
         def trash(src: str, path: str = "/"):

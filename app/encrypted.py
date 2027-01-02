@@ -113,6 +113,11 @@ class Restic:
                 out.append({k: n.get(k) for k in ("name", "path", "type", "size", "mtime")})
         return sorted(out, key=lambda n: (n["type"] != "dir", n["name"].lower()))
 
+    def names(self, snapshot):
+        """The path of every file in a snapshot."""
+        nodes = (json.loads(line) for line in self._run("ls", _id(snapshot)).splitlines())
+        return [n["path"] for n in nodes if "path" in n and n.get("type", "dir") != "dir"]
+
     def diff(self, old, new):
         """[[path, "replaced" | "new" | "deleted"]] for the files that differ between two snapshots."""
         out = []

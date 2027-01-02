@@ -21,7 +21,11 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Databases copied safely**: SQLite, and PostgreSQL, MySQL and MariaDB in Docker.
 - **A warning when far more files change than usual**, which can be ransomware. Old backups are then kept until you have looked.
 - **Keep forever**: mark a backup that must never be thinned out.
-- **Phone alerts** for failed or overdue backups, lost connections and low storage.
+- **Phone alerts** for failed or overdue backups, lost connections and low storage, through Home Assistant, ntfy or email, and a summary every week if you like.
+- **Search every backup by name**, including files that were deleted long ago.
+- **Speed limits** by time of day, and **two-step sign-in** with an authenticator app.
+- **Suggestions for what to leave out**: caches and other things that programs make again by themselves.
+- **A forecast** of when the backup disk will be full.
 
 Built on [restic](https://restic.net), its [REST server](https://github.com/restic/rest-server) and rsync.
 
@@ -95,6 +99,12 @@ Choose **Browse and restore**, then **Recently changed files**. It shows the fol
 
 You get one version per backup, so a file saved twice between two backups keeps only the second. If a file took the place of a folder with the same name, look for the old folder with **Browse by date**.
 
+### Search every backup
+
+Open the **Explorer** tab, type parts of the name or folder under **Find a file in every backup**, and choose **Search**. It looks in the newest backup of each job, and in everything that was deleted since the oldest one. Click a file to see its versions. The first search reads the lists of all files, which can take a few minutes with many of them.
+
+The server cannot search encrypted backups. Search on the client's page for those, or unlock them on the server and use **Browse**.
+
 ### Old backups
 
 On the server's page, open **Clients** and choose **Old backups** on a client's card. By default the server keeps:
@@ -129,6 +139,14 @@ Backups go on, but none of that job's old backups are deleted until you choose *
 - **Disk checks.** The server reads what it stores again, a little each day, and gets through everything in about 30 days. It can tell if encrypted data is damaged without the key. Files in normal folders are compared with how they were when the server first read them, so damage from before that is not found. See **Storage** on the server's page.
 
 If damage is found, the disk may be failing. Move to another disk, and make new backups there.
+
+### What should I leave out?
+
+When you add or edit a job, choose **Suggest things to leave out**. It looks for caches, downloaded packages, thumbnails and the like, and shows how big they are. Nothing is left out until you choose **Leave these out** and save the job.
+
+### Limit the speed
+
+Open **Settings** on the client and set a **Speed limit**, always or only between two times. It covers everything the client sends to the server, for all kinds of backup.
 
 ### Databases
 
@@ -312,6 +330,15 @@ New jobs appear by themselves.
 
 The BackUpHub icon needs Home Assistant 2026.3 or newer, and appears once the integration is installed and Home Assistant has restarted. Everything else works on older versions.
 
+### Email and ntfy, without Home Assistant
+
+Open **Settings** and fill in **Email and ntfy alerts**. Each machine sends its own, so set it up on the server at least: it notices when a client has gone silent.
+
+- **ntfy** is a free app for phone alerts. Make up a long, random topic name, subscribe to it in the app, and enter its address, such as `https://ntfy.sh/a-long-secret-name`. Anyone who knows the name can read the messages. You can also use your own ntfy server.
+- **Email** needs a mail server, and usually an app password from your email provider.
+
+You get a message when a problem has lasted for a minute or so, again each day while it lasts, and once it is fixed. **A summary every week** lists each job and its last good backup, so silence does not have to mean that all is well. Messages contain the names of machines and jobs, and can contain file names.
+
 ### Other monitoring tools
 
 `GET https://ADDRESS:8443/api/monitor` returns the same status as JSON, with the header `Authorization: Bearer TOKEN`. The token is the `t` value inside the connection code, which is URL-safe base64 of a small JSON object.
@@ -354,6 +381,10 @@ docker compose up -d
 
 HACS shows integration updates separately. Settings and backups are kept.
 
+### Use another version
+
+To go back to an earlier version, put its number in `~/backuphub/.env`, such as `BACKUPHUB_VERSION=0.14.0`, then run `docker compose up -d`. Remove the line to get the newest again. Versions from 0.14.0 on can be chosen. Keep a copy of `data` before you go back.
+
 ### From version 0.8 or older
 
 Your old `docker-compose.yml` still works, but it says what the machine does, so the web page cannot change it. To move to the new one, which is the same for every machine:
@@ -376,6 +407,7 @@ Everything is set in the web pages except these, which go in `~/backuphub/.env`:
 | `STORAGE_PATH` | A folder for backups on a disk that is not under `/mnt` or `/media` |
 | `HUB_PORT` | Port of the web page, 8443 if left out. Choose it before pairing |
 | `HUB_SECOND_PORT` | Port of the second web page, 8444 if left out |
+| `BACKUPHUB_VERSION` | The version to run, the newest if left out |
 | `HUB_STORE_PORT` | Port for backup data, 8200 if left out. Choose it before pairing |
 
 Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media`. To offer another place, add a line under `volumes` such as `- /path/to/disk:/targets/mydisk`.
@@ -389,6 +421,7 @@ Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media
 | "The backup disk is missing" | Mount the disk again, then `docker compose restart` |
 | Lost the setup code | `docker compose logs` |
 | Forgot the web password | `docker compose down`, `sudo rm data/auth.db`, `docker compose up -d`, then use the new setup code from the log. Backups are not affected |
+| Lost the phone with the sign-in codes | Use a spare code. Without one, do the same as for a forgotten password |
 | Pairing cannot reach the server | Check the saved address, and that a firewall allows ports 8443 and 8200 |
 | Tailscale says connected, but the server cannot be reached | Check the tags of both machines and the access rules under [Remote clients](#remote-clients) |
 | A port is already in use | Set another one in `.env`, as under [Settings](#settings), before pairing |
@@ -404,6 +437,9 @@ Restores can go to `~/backuphub/restore`, or to anything under `/mnt` or `/media
 
 - With **Databases in Docker** turned on, someone who breaks into BackUpHub on that machine could control all of its containers.
 - The server never sees the file names of encrypted jobs. Their errors only say to look on the client's own page.
+
+- **Two-step sign-in**, under **Settings**, asks for a code from an authenticator app as well as the password. Each code works once, and wrong ones slow down further tries.
+- Passwords for email and ntfy are stored in `data`, and are not shown on the page again.
 
 ## Development
 

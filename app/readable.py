@@ -190,6 +190,14 @@ class Readable:
                         "type": kind, "size": s.st_size, "mtime": s.st_mtime})
         return sorted(out, key=lambda n: (n["type"] != "dir", n["name"].lower()))
 
+    def names(self, snapshot):
+        """The path of every file in a snapshot."""
+        top, out = self.path(snapshot), []
+        for folder, folders, files in os.walk(top):
+            here = folder[len(top):]
+            out += [f"{here}/{f}".encode("utf-8", "replace").decode() for f in files + [d for d in folders if os.path.islink(os.path.join(folder, d))]]
+        return out
+
     def diff(self, old, new):
         """[[path, "replaced" | "new" | "deleted"]] for the files that differ between two snapshots."""
         # A name that is not valid text would otherwise stop the whole answer from being sent.
@@ -286,6 +294,15 @@ class Readable:
                 else:
                     folders[n["name"]] = n
         return sorted(folders.values(), key=lambda n: n["name"].lower()) + sorted(files, key=lambda n: (-n["deleted"], n["name"].lower()))
+
+    def binned_names(self):
+        """{path: (when it was deleted, snapshot)} for everything in the trash can"""
+        out = {}
+        for date in self._trash_dates():
+            when = datetime.datetime.strptime(date, STAMP).timestamp()
+            for p in self.names(IN_TRASH + date):
+                out.setdefault(p, (when, IN_TRASH + date))
+        return out
 
     def times(self):
         return {n: datetime.datetime.strptime(n, STAMP) for n in self.snapshots()}

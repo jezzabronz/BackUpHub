@@ -62,6 +62,38 @@ def trash_folder(gone, path):
     return sorted(folders.values(), key=lambda n: n["name"].lower()) + sorted(files, key=lambda n: (-n["deleted"], n["name"].lower()))
 
 
+def found(names, gone, words):
+    """Files whose path has all of these words in it. names is {path: snapshot} of files that are still there, and gone is
+    {path: (when it was deleted, last snapshot that has it)}."""
+    words = [w.lower() for w in words]
+    hits = []
+    for source in (names, gone):
+        for path, at in source.items():
+            low = path.lower()
+            if all(w in low for w in words) and not (source is gone and path in names):
+                when, snapshot = at if source is gone else (None, at)
+                name = path.rsplit("/", 1)[-1]
+                hits.append({"path": path, "name": name, "snapshot": snapshot, "deleted": when, "close": not all(w in name.lower() for w in words)})
+    hits.sort(key=lambda h: (h.pop("close"), h["deleted"] is not None, h["path"].lower()))
+    return {"files": hits[:SHOWN], "more": max(0, len(hits) - SHOWN)}
+
+
+class Names:
+    """Remembers what is in the newest backups, so that the second search is quick."""
+
+    def __init__(self, keep=4):
+        self.keep, self.known, self.lock = keep, collections.OrderedDict(), threading.Lock()
+
+    def of(self, engine, src, snapshot):
+        with self.lock:  # two searches at once must not read the same listing twice
+            if (src, snapshot) not in self.known:
+                self.known[src, snapshot] = engine.names(snapshot)
+                while len(self.known) > self.keep:
+                    self.known.popitem(last=False)
+            self.known.move_to_end((src, snapshot))
+            return self.known[src, snapshot]
+
+
 class Differ:
     """Remembers comparisons, because two finished backups never change."""
 

@@ -5,3 +5,4 @@ jinja2
 python-multipart
 argon2-cffi
 cryptography
+segno

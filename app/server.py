@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import certs, compact, convert, leaveout, monitor, pins, scrub, thin, tunnel, unusual, usage
+from . import alerts, certs, compact, convert, forecast, leaveout, monitor, pins, scrub, thin, tunnel, unusual, usage
 from .tailnet import Tailnet
 from .browser import Browser, chunks, guarded
 from .core import DB, GUIDED, digest, restart
@@ -453,13 +453,18 @@ def build(data, require, port, web_cert):
         space.request(cid)
         return {"ok": True}
 
+    def filling(cid=""):
+        """Days until the disk, or this client's quota, is full"""
+        limit = (space.storage_for(cid) or {}).get("total") if cid else monitor.disk(storage, 100)["total"]
+        return forecast.days_left(space.history(cid), limit)
+
     @ui.get("/server")
     def overview():
         adopt_unknown()
         for c in db.q("SELECT id FROM clients WHERE encrypted_bytes IS NULL"):
             space.request(c["id"])
         d = monitor.disk(storage, 100)
-        return {"scrub": {"now": scrubber.now, "busy": scrubber.busy.locked(), "days": scrub.DAYS}, "address": db.get("address"), "store_running": store.running(), "disk_total": d["total"], "disk_free": d["free"],
+        return {"full_in": forecast.words(filling()), "scrub": {"now": scrubber.now, "busy": scrubber.busy.locked(), "days": scrub.DAYS}, "address": db.get("address"), "store_running": store.running(), "disk_total": d["total"], "disk_free": d["free"],
                 "storage": {"chosen": bool(place.saved), "name": place.shown(storage) if place.saved else None, "problem": place.problem()}, "undo_days": thin.SAFE_DAYS,
                 "clients": [{**c, "unusual": strange(c["id"]), "scrub": scrubber.last(c["id"]), "undo": thin.safety_copy(storage, c["id"])[1], "used": space.used(c["id"]), "parts": space.parts(c["id"]), "encrypted": os.path.isfile(os.path.join(storage, c["id"], "config")),
                              "readable": [{"id": i, "name": n, "compact": False} for i, n, _ in readable_jobs(c["id"])]
@@ -789,6 +794,12 @@ def build(data, require, port, web_cert):
     def readable_diff(uid: str, snap: str, old: str, request: Request):
         return guarded(readable(agent(request)["id"], uid).diff, old, snap)
 
+    @public.get("/readable/{uid}/search")
+    def readable_search(uid: str, q: str, request: Request):
+        cid = agent(request)["id"]
+        e = readable(cid, uid)
+        return browser.find(e, f"{cid}.{uid}", e.listing(), q[:200])
+
     @public.get("/readable/{uid}/trash")
     def readable_trash(uid: str, path: str, request: Request):
         return guarded(readable(agent(request)["id"], uid).trash, path)
@@ -911,7 +922,9 @@ def build(data, require, port, web_cert):
         problems = monitor.low_disk("Backup storage", d) + tailnet.problems()
         if missing := place.saved and place.problem():
             problems.append(missing)
-        elif db.get("address") and not store.running():
+        elif (days := filling()) is not None and days < 14 and not d["low"]:
+            problems.append(f"Backup storage will be full in {forecast.words(days)}, if it goes on like this")
+        if not missing and db.get("address") and not store.running():
             problems.append("The storage service is not running")
         clients = []
         for c in db.q("SELECT * FROM clients WHERE revoked=0 ORDER BY name"):
@@ -929,4 +942,18 @@ def build(data, require, port, web_cert):
             clients.append({"id": c["id"], "storage": quota, "name": c["name"], "connected": connected, "last_seen": c["last_seen"], "jobs": jobs})
         return {"problems": problems, "storage": d, "clients": clients}
 
-    return [ui, public, tailnet.router(require), *monitor.routers(db, require, "server", port, web_cert, status)], lambda: (tailnet.close(), scrubber.close(), space.close(), deleting.close(), store.close())
+    def summary():
+        """Lines for the weekly message"""
+        s, d = status(), monitor.disk(storage, 100)
+        full, out = forecast.words(filling()), []
+        out.append("Everything is fine." if not s["problems"] else "Needs a look:\n" + "\n".join("- " + p for p in s["problems"]))
+        out.append(f"\nBackup disk: {d['used_percent']}% full, {monitor.gib(d['free'])} free." + (f" Full in {full}, if it goes on like this." if full else ""))
+        for c in s["clients"]:
+            out.append(f"\n{c['name']}, {monitor.gib(space.used(c['id']) or 0)}")
+            out += [monitor.job_line(j) for j in c["jobs"]] or ["- No jobs yet"]
+        return out
+
+    messages = alerts.Alerts(db, lambda: "server", lambda: status()["problems"], summary)
+    messages.start()
+
+    return [ui, public, messages.router(require), tailnet.router(require), *monitor.routers(db, require, "server", port, web_cert, status)], lambda: (tailnet.close(), messages.closing.set(), scrubber.close(), space.close(), deleting.close(), store.close())
