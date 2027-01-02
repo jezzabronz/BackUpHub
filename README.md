@@ -13,7 +13,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Schedules**, set per job in the browser.
 - **Live progress**: a progress bar and the file being backed up right now.
 - **Browse and restore from either machine**, as normal files and folders in the **Explorer** tab. Photos, videos, PDFs and text open in the page, with arrows to the next one. Text that has an older version can be compared with it, line by line. If the client dies, the server's page has a full recovery guide.
-- **Windows and Mac clients**, without Docker.
+- **Windows and Intel Mac clients**, without Docker. Newer Macs are coming later.
 - **Remote clients**: back up from another network through Tailscale, built in, with no router ports to open.
 - **Servers can back up to other servers**, and one machine can be a server and a client at once.
 - **Quotas and graphs**: give each client its own share of the disk, and see what each backup uses, how it grows, and how recent backups went.
@@ -261,7 +261,9 @@ The server still needs an address under **Storage**, even if every client is rem
 
 ### Windows and Mac
 
-A Windows PC or a Mac can be a client, without Docker. The server still has to run on Linux.
+A Windows PC or a Mac with an Intel chip can be a client, without Docker. The server still has to run on Linux.
+
+**Macs with an Apple chip (M1 and later) do not work yet.** That version is written but has not passed its tests. To see which chip yours has, open the Apple menu and **About This Mac**.
 
 **Windows 10 or 11:** right-click Start, open **Terminal (Admin)** or PowerShell as administrator, and run:
 
@@ -269,7 +271,7 @@ A Windows PC or a Mac can be a client, without Docker. The server still has to r
 irm https://raw.githubusercontent.com/jezzabronz/BackUpHub/main/native/install-windows.ps1 | iex
 ```
 
-**Mac:** open Terminal and run:
+**Mac with an Intel chip:** open Terminal and run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jezzabronz/BackUpHub/main/native/install-mac.sh | sudo bash

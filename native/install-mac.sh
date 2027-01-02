@@ -5,6 +5,9 @@
 set -e
 [ "$(uname)" = Darwin ] && [ "$(id -u)" = 0 ] || { echo "Run this on a Mac, with sudo."; exit 1; }
 program=/usr/local/backuphub; home="/Library/Application Support/BackUpHub"; plist=/Library/LaunchDaemons/io.github.jezzabronz.backuphub.plist
+if [ "$1" != remove ] && [ -z "$BACKUPHUB_TAR" ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+  echo "BackUpHub is not ready for Macs with an Apple chip (M1 and later) yet. Nothing was changed."; exit 1
+fi
 launchctl bootout system "$plist" 2>/dev/null || true
 if [ "$1" = remove ]; then rm -rf "$program" "$plist"; echo "BackUpHub is removed. Its settings are still in $home."; exit; fi
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT

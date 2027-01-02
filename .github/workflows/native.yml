@@ -3,6 +3,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:  # tests the client for newer Macs, which is not released yet: GitHub rarely has such a Mac free
 permissions:
   contents: read
 jobs:
@@ -10,10 +11,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: windows-latest, server: windows_amd64.zip}
-          - {os: macos-15, server: darwin_arm64.tar.gz}
-          - {os: macos-15-intel, server: darwin_amd64.tar.gz}
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          && '[{"os": "macos-15", "server": "darwin_arm64.tar.gz"}]'
+          || '[{"os": "windows-latest", "server": "windows_amd64.zip"}, {"os": "macos-15-intel", "server": "darwin_amd64.tar.gz"}]') }}
     runs-on: ${{ matrix.os }}
     defaults: {run: {shell: bash}}
     env: {PYTHONUTF8: "1"}
