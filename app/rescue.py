@@ -190,7 +190,10 @@ class Rescue:
         with open(at("etc/fstab")) as f:
             old = f.read()
         room = shutil.disk_usage(TARGET).free
-        swap = bool(re.search(r"^[^#\n]*\sswap\s", old, re.M)) and room > 8 << 30
+        had_swap = bool(re.search(r"^[^#\n]*\sswap\s", old, re.M))
+        swap = had_swap and room > 8 << 30
+        if had_swap and not swap:
+            s["notes"].append("The machine had swap space. It was left out, as the new disk has little room")
         text, notes = new_fstab(old, uuid(root), uuid(efi), swap)
         s["notes"] += notes
         shutil.copyfile(at("etc/fstab"), at("etc/fstab.before-restore"))

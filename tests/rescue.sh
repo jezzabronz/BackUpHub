@@ -10,7 +10,7 @@ echo kakapo | sudo tee "$w/machine/etc/marker" >/dev/null; echo machine | sudo t
 sudo ip addr add 10.0.2.2/32 dev lo; mkdir "$w/server" "$w/client" "$w/storage"
 docker run -d --name rescue-server --network host -e HUB_ROLE=server -e HUB_PORT=9443 -v "$w/server:/data" -v "$w/storage:/storage" "$app" >/dev/null
 docker run -d --name rescue-client --network host -e HUB_ROLE=client -e HUB_PORT=9444 -v "$w/client:/data" -v "$w/machine:/host:ro" "$app" >/dev/null
-truncate -s 8G "$w/disk"; uefi=(-drive "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd")
+truncate -s 16G "$w/disk"; uefi=(-drive "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd")
 vm() { sudo timeout "$1" qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 3072 -display none -no-reboot -serial "file:$w/$2.log" -drive "file=$w/disk,format=raw,if=virtio,cache=unsafe" "${@:3}"; }
 touch "$w/stick.log"; cp /usr/share/OVMF/OVMF_VARS_4M.fd "$w/vars"
 vm 900 stick "${uefi[@]}" -drive "if=pflash,format=raw,file=$w/vars" -device qemu-xhci -drive "if=none,id=stick,format=raw,readonly=on,file=dist/backuphub-rescue.iso" -device usb-storage,drive=stick,bootindex=0 \
