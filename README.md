@@ -7,6 +7,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **One install for every machine.** Choose in the browser whether it is a client, a server or both.
 - **Compact backups, for your own server.** Compressed, with identical data stored once, so a big file that changes a little takes little extra space. Browse them on the server's page without a key.
 - **Encrypted backups, for someone else's server.** Files are encrypted before they leave, and the backup server cannot read them.
+- **Or in the cloud**: encrypted backups sent straight to Backblaze B2, Amazon S3 or any storage compatible with S3.
 - **Or readable backups**: dated folders of ordinary files on the server's disk that you can open without BackUpHub. You choose per job, and a hacked client cannot delete old backups of any kind.
 - **Clean up**: delete files you now leave out from the old backups too, after seeing what would go.
 - **Schedules**, set per job in the browser.
@@ -203,6 +204,24 @@ For readable backups, the server's disk needs a Linux filesystem such as ext4, B
 **To unencrypt a job later**, choose **Edit** and set **Storage** to **Readable, on the server**. New backups are then readable. Leave **Also unencrypt the backups already made** ticked to turn the older ones into dated folders too. This happens on the server at the start of the next backup, needs room for a full copy, and sends the recovery key to the server for that one use. The encrypted copies stay until you delete them: on the server's page, open the client with its recovery key and choose **Delete encrypted backups**. A client can never delete them.
 
 Then add your bigger folders. The first backup copies everything, and later ones send only changes. A backup missed because the machine was off runs when it is back on.
+
+### Cloud storage
+
+A client can also send encrypted backups to a storage company, so that they survive a fire or a theft. This needs no backup server, but one at home is faster and free to restore from, so the best setup is a job for each.
+
+1. At your provider, make a **private bucket**, and a key that may only read and write that bucket. For Backblaze B2, copy the **Endpoint** shown with the bucket and make an **application key**.
+2. On the client, open **Settings**, then **Cloud storage**, and enter them. Use a different **Folder in the bucket** for each machine.
+3. Save the recovery key that is shown somewhere off this machine.
+4. Add a job, or edit one, and choose **Encrypted, in cloud storage**.
+
+Good to know:
+
+- Everything is encrypted before it leaves, and the company cannot read names or contents.
+- Old backups are deleted by this client, once a day at most, with the numbers under **Old backups** in **Cloud storage**. **Keep forever** works too.
+- **The client holds a key that can delete these backups.** Unlike with a BackUpHub server, someone who breaks into the client could delete them. If your provider offers it, turn on versioning for the bucket, so that deleted data can be brought back for a while.
+- You pay the provider for space, and some charge for downloads. Test restores and searches download a little.
+- A **Speed limit** covers the cloud too.
+- **If the machine is lost**, install the client on a new one and enter the same bucket and folder under **Open the backups of a machine that was lost**, with its recovery key. Without BackUpHub, any [restic](https://restic.net) can open them.
 
 ### Remote clients
 

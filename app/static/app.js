@@ -420,12 +420,35 @@ async function alertsCard() {
     el("div", { className: "row" }, button("Save", async () => { await save(); say("Saved.", "good"); }, "primary"), button("Save and send a test", async () => { await save(); await api("POST", "/alerts/test"); say("Sent. Check that it has arrived.", "good"); })));
 }
 
+// Encrypted backups in rented storage, without a backup server.
+const CLOUDS = [["Backblaze B2", "https://s3.us-west-004.backblazeb2.com", "The Endpoint is shown with your bucket. Make an application key that may read and write this bucket."], ["Amazon S3", "https://s3.amazonaws.com", "Enter the bucket's region too."], ["Another one", "https://", "Any storage that is compatible with S3, such as Wasabi, Cloudflare R2, Hetzner or your own MinIO."]];
+async function cloudCard() {
+  const d = await api("GET", "/client/cloud"), p = d.place, out = el("div"), redo = async () => box.replaceWith(await cloudCard());
+  const which = field("Provider", {}, "select"), hint = soft(""), url = field("Endpoint", { value: p ? p.url : "", placeholder: CLOUDS[0][1] }), bucket = field("Bucket", { value: p ? p.bucket : "" }), folder = field("Folder in the bucket, different for each machine", { value: p ? p.folder : "backuphub" }), region = field("Region, if your provider needs one", { value: p ? p.region : "" }),
+    id = field("Key ID", { value: p ? p.key_id : "", autocomplete: "off" }), secret = field("Secret key" + (p ? " (saved, leave empty to keep it)" : ""), { type: "password", autocomplete: "new-password" }), old = field("Recovery key", { type: "password", autocomplete: "off" });
+  which.input.append(...CLOUDS.map(([textContent], value) => el("option", { value, textContent })));
+  which.input.onchange = () => { const c = CLOUDS[which.input.value]; url.input.placeholder = c[1]; hint.textContent = c[2]; }; which.input.onchange();
+  const showKey = k => out.replaceChildren(soft("Save this somewhere off this machine. Without it, nobody can open these backups if this machine is lost."), code(k));
+  const form = [...(p ? [] : [...which.node, hint]), ...url.node, ...bucket.node, ...folder.node, ...region.node, ...id.node, ...secret.node, el("details", {}, el("summary", { textContent: "Open the backups of a machine that was lost" }), soft("Use the same bucket and folder as that machine, and its recovery key."), ...old.node),
+    el("div", { className: "row" }, button(p ? "Save" : "Connect", async () => {
+      const r = await api("PUT", "/client/cloud", { url: url.input.value.trim(), bucket: bucket.input.value.trim(), folder: folder.input.value.trim(), region: region.input.value.trim(), key_id: id.input.value.trim(), secret: secret.input.value || null, recovery_key: old.input.value || null });
+      const next = await cloudCard(); box.replaceWith(next); next.append(el("div", { className: "ok", textContent: r.found ? "Connected. There are backups here already." : "Connected. Now add or edit a job, and choose cloud storage." }), soft("Save this recovery key somewhere off this machine. Without it, nobody can open these backups if this machine is lost."), code(r.recovery_key));
+    }, "primary"))];
+  const k = d.keep, on = el("input", { type: "checkbox", checked: k.enabled }), num = (label, value, min) => field(label, { type: "number", min, max: 1000, value }), f = { recent: num("Days to keep every backup", k.recent, 1), daily: num("Then daily ones", k.daily, 0), weekly: num("Weekly ones", k.weekly, 0), monthly: num("Monthly ones", k.monthly, 0), months: num("Delete everything older than this many months", k.months, 1) };
+  const box = p ? card("Cloud storage", el("div", { className: "ok", textContent: "Connected to " + p.bucket + " at " + p.url.replace(/^https?:\/\//, "") }), d.size !== null && soft(size(d.size) + " stored there"), d.last && d.last.error && el("div", { className: "failed", textContent: d.last.error }),
+      el("details", {}, el("summary", { textContent: "Old backups" }), el("label", { className: "check" }, on, "Delete old backups"), ...Object.values(f).flatMap(x => x.node), el("div", { className: "row" }, button("Save", async () => { await api("PUT", "/client/cloud/keep", { enabled: on.checked, ...Object.fromEntries(Object.entries(f).map(([n, x]) => [n, +x.input.value])) }); say("Saved.", "good"); }))),
+      el("details", {}, el("summary", { textContent: "Change the connection" }), ...form), el("div", { className: "row" }, button("Browse", () => browse("cloud storage", "/client/sources/cloud", clientPage, ["zip", "tar"])), button("Show recovery key", async () => showKey((await api("GET", "/client/cloud/recovery-key")).recovery_key)),
+        button("Disconnect", async () => { if (!confirm("Disconnect from cloud storage? The backups there stay, and you go on paying for them until you delete them at your provider.")) return; await api("DELETE", "/client/cloud"); await redo(); })), out)
+    : card("Cloud storage", soft("Keeps encrypted backups with a storage company, so they survive a fire or a theft. They are encrypted here first, and the company cannot read them. You pay the company for the space."), el("details", {}, el("summary", { textContent: "Set it up" }), ...form));
+  return box;
+}
+
 async function speedCard() {
   const s = await api("GET", "/client/speed"), on = el("input", { type: "checkbox", checked: s.enabled }), mbit = field("At most, in megabits a second", { type: "number", min: 1, step: "any", value: s.mbit }), when = field("When", {}, "select"), a = field("From", { type: "time", value: s.start }), b = field("To", { type: "time", value: s.end });
   when.input.append(el("option", { value: "always", textContent: "Always" }), el("option", { value: "between", textContent: "Only between these times" })); when.input.value = s.always ? "always" : "between";
   const times = el("div", { className: "under" }, ...a.node, ...b.node), more = el("div", { className: "under" }, ...mbit.node, ...when.node, times), show = () => { more.hidden = !on.checked; times.hidden = when.input.value === "always"; };
   on.onchange = when.input.onchange = show; show();
-  return card("Speed limit", soft("Keeps backups from using up your internet connection. It counts for everything that this machine sends to the server, and starts with the next backup."), el("label", { className: "check" }, on, "Limit how fast backups are sent"), more,
+  return card("Speed limit", soft("Keeps backups from using up your internet connection. It counts for everything that this machine sends to the server or the cloud, and starts with the next backup."), el("label", { className: "check" }, on, "Limit how fast backups are sent"), more,
     el("div", { className: "row" }, button("Save", async () => { await api("PUT", "/client/speed", { enabled: on.checked, mbit: +mbit.input.value, always: when.input.value === "always", start: a.input.value, end: b.input.value }); say("Saved.", "good"); }, "primary")));
 }
 
@@ -1075,7 +1098,7 @@ async function browse(title, src, back, archives, extra, leave = "Back", changed
   if (snaps.length) { await files.open(); if (changedFirst) tabs[1].click(); await poll(); }
 }
 
-function jobForm(j, clock, encryptedOnly, canCompact) {
+function jobForm(j, clock, encryptedOnly, canCompact, place = { server: true }) {
   if (j.kind === "copies") {
     const name = field("Name", { value: j.name }), sched = scheduleEditor(j.schedule, clock);
     return { node: [...name.node, ...sched.node], value: () => ({ name: name.input.value.trim(), kind: "copies", paths: [], excludes: [], schedule: sched.value() }) };
@@ -1083,11 +1106,11 @@ function jobForm(j, clock, encryptedOnly, canCompact) {
   const chosen = new Set(j.paths), name = field("Name", { placeholder: "Photos", value: j.name }), kind = field("Storage", {}, "select");
   const ex = field("Leave out (one pattern per line)", { rows: 3, placeholder: "cache", value: j.excludes.join("\n") }, "textarea"), sched = scheduleEditor(j.schedule, clock);
   const offer = (value, textContent, ok) => ok || j.kind === value ? [el("option", { value, textContent })] : [];
-  kind.input.append(...offer("compact", "Compact (recommended)", !encryptedOnly && canCompact), ...offer("readable", "Readable, as normal folders", !encryptedOnly), ...offer("encrypted", "Encrypted", true));
+  kind.input.append(...offer("compact", "Compact (recommended)", place.server && !encryptedOnly && canCompact), ...offer("readable", "Readable, as normal folders", place.server && !encryptedOnly), ...offer("encrypted", "Encrypted", place.server || !place.cloud), ...offer("cloud", "Encrypted, in cloud storage", place.cloud));
   kind.input.value = j.kind;
   const old = el("input", { type: "checkbox", checked: true }), convert = el("div", {}, el("label", { className: "check" }, old, "Also unencrypt the backups already made"),
     soft("The next backup starts with this. It sends your recovery key to the server, which uses it once and does not keep it. The encrypted copies stay until you delete them on the server's page."));
-  const about = soft(""), explain = () => { convert.hidden = !(j.id && j.kind === "encrypted" && kind.input.value === "readable"); about.textContent = kind.input.value === "compact" ? "Takes the least space: files are compressed, and identical data is stored once. Anyone who can use the server can open them, and you can browse them there without a key. On the disk itself they are not normal files." + (j.id && j.kind === "readable" ? " Older backups stay in normal folders. You can move them on the server's page, under Clients, then Clean up." : "") : kind.input.value === "encrypted" ? "Nobody can read these files on the server's disk without your recovery key. Best for a server you do not fully control."
+  const about = soft(""), explain = () => { convert.hidden = !(j.id && j.kind === "encrypted" && kind.input.value === "readable"); about.textContent = kind.input.value === "cloud" ? "Sent straight to the cloud storage from Settings, and not to your server. Nobody can read it without your recovery key. Keep a job on your own server as well: it is faster and costs nothing to restore from." : kind.input.value === "compact" ? "Takes the least space: files are compressed, and identical data is stored once. Anyone who can use the server can open them, and you can browse them there without a key. On the disk itself they are not normal files." + (j.id && j.kind === "readable" ? " Older backups stay in normal folders. You can move them on the server's page, under Clients, then Clean up." : "") : kind.input.value === "encrypted" ? "Nobody can read these files on the server's disk without your recovery key. Best for a server you do not fully control."
     : "Kept as normal dated folders, which can be opened without BackUpHub. A file that changes is stored whole again, and files are only compressed if the server's disk does that." + (!canCompact && !encryptedOnly ? " Update BackUpHub on the server to save space with Compact." : ""); };
   kind.input.onchange = explain; explain();
   // Caches and such, found by looking through the chosen folders.
@@ -1113,13 +1136,13 @@ function jobForm(j, clock, encryptedOnly, canCompact) {
       return { name: name.input.value.trim(), kind: kind.input.value, paths: [...chosen], excludes: ex.input.value.split("\n").map(x => x.trim()).filter(Boolean), schedule: sched.value(), databases: safe.checked, unencrypt: !convert.hidden && old.checked };
     } };
 }
-function editPage(j, clock, encryptedOnly, canCompact) {
+function editPage(j, clock, encryptedOnly, canCompact, place) {
   clearInterval(timer);
-  const form = jobForm(j, clock, encryptedOnly, canCompact);
+  const form = jobForm(j, clock, encryptedOnly, canCompact, place);
   main.replaceChildren(card("Edit " + j.name, ...form.node, el("div", { className: "row" },
     button("Save changes", async () => { await api("PUT", "/client/jobs/" + j.id, form.value()); await clientPage(); }, "primary"), button("Back", clientPage),
     button("Delete job", async () => {
-      if (!confirm("Delete the job " + j.name + "? It will not run again. Backups it already made are kept on the server, under Browse all backups.")) return;
+      if (!confirm("Delete the job " + j.name + "? It will not run again. Backups it already made are kept, and can still be browsed.")) return;
       await api("DELETE", "/client/jobs/" + j.id);
       await clientPage();
     }))));
@@ -1172,7 +1195,7 @@ async function allBackups() {
 }
 
 async function addPage() {
-  const s = await api("GET", "/client"), form = jobForm({ name: "", kind: s.can_compact && !s.encrypted_only ? "compact" : "encrypted", paths: [], excludes: [], schedule: OFF }, s.clock, s.encrypted_only, s.can_compact);
+  const s = await api("GET", "/client"), form = jobForm({ name: "", kind: !s.server && s.cloud ? "cloud" : s.can_compact && !s.encrypted_only ? "compact" : "encrypted", paths: [], excludes: [], schedule: OFF }, s.clock, s.encrypted_only, s.can_compact, s);
   clearInterval(timer); goTab("jobs");
   main.replaceChildren(card("Add a job", ...form.node, el("div", { className: "row" }, button("Save job", async () => { await api("POST", "/client/jobs", form.value()); await clientPage(); }, "primary"), button("Back", clientPage))));
   scrollTo(0, 0);
@@ -1212,11 +1235,11 @@ async function clientPage() {
     times.replaceChildren(bars(d.jobs.filter(j => took[j.id] !== undefined).map(j => ({ name: j.name, value: took[j.id] })), duration, "Nothing has run in the last two weeks."));
     jobs.replaceChildren(...(d.jobs.length ? d.jobs.map(j => {
       const r = last[j.id];
-      return el("div", { className: "job" }, el("div", {}, el("strong", { textContent: j.name }), soft((j.kind === "readable" ? "Readable, on the server: " : j.kind === "compact" ? "Compact, on the server: " : j.kind === "copies" ? "Newest backup of every job on this server" : j.kind === "encrypted" ? "Encrypted, on the server: " : "No longer supported: ") + j.paths.join(", "))),
+      return el("div", { className: "job" }, el("div", {}, el("strong", { textContent: j.name }), soft((j.kind === "readable" ? "Readable, on the server: " : j.kind === "compact" ? "Compact, on the server: " : j.kind === "copies" ? "Newest backup of every job on this server" : j.kind === "encrypted" ? "Encrypted, on the server: " : j.kind === "cloud" ? "Encrypted, in cloud storage: " : "No longer supported: ") + j.paths.join(", "))),
         el("div", {}, describe(j.schedule), soft(j.next ? "Next: " + brief(j.next) : "")),
         el("div", {}, r ? el("div", { className: r.status, textContent: r.status === "running" ? "Running" : "Last run " + r.status + ", " + brief(r.finished) }) : soft("Never run"), proved((d.status[j.id] || {}).proof)),
         d.unusual.includes(j.uid) && el("div", { className: "warning odd" }, "Far more files than usual changed. Choose Browse and restore, then Recently changed files, to see them. No old backups are deleted until you choose this.", el("div", { className: "row" }, button("This is fine", async () => { await api("POST", "/client/jobs/" + j.id + "/fine"); fill(await api("GET", "/client")); }))),
-        el("div", { className: "row" }, r && j.kind !== "copies" && button("Test a restore", async () => { say("Reading some files back. This can take two minutes.", "plain"); const t = await api("POST", "/client/jobs/" + j.id + "/prove"); fill(await api("GET", "/client")); t.ok ? say(tested(t), "good") : say("The test restore failed: " + t.message); }), button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Browse and restore", () => j.kind === "copies" ? allBackups() : browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "readable" ? ["tar"] : ["zip", "tar"])), button("Edit", () => editPage(j, d.clock, d.encrypted_only, d.can_compact))));
+        el("div", { className: "row" }, r && j.kind !== "copies" && button("Test a restore", async () => { say("Reading some files back. This can take two minutes.", "plain"); const t = await api("POST", "/client/jobs/" + j.id + "/prove"); fill(await api("GET", "/client")); t.ok ? say(tested(t), "good") : say("The test restore failed: " + t.message); }), button("Back up now", async () => { await api("POST", "/client/jobs/" + j.id + "/run"); await watch(); live.node.scrollIntoView({ block: "nearest" }); }), button("Browse and restore", () => j.kind === "copies" ? allBackups() : browse(j.name, "/client/sources/" + j.id, clientPage, j.kind === "readable" ? ["tar"] : ["zip", "tar"])), button("Edit", () => editPage(j, d.clock, d.encrypted_only, d.can_compact, d))));
     }) : [soft("No backup jobs yet. Choose Add a job to make one.")]));
     runs.replaceChildren(d.runs.length ? el("table", { className: "list" }, el("tr", {}, ["Job", "Started", "Took", "Result"].map(textContent => el("th", { textContent }))), d.runs.map(r => el("tr", {}, el("td", {}, names[r.job] || "Job " + r.job, r.message && soft(r.message)), el("td", { textContent: brief(r.started) }), el("td", { textContent: r.finished ? duration(r.finished - r.started) : "" }), el("td", { className: r.status, textContent: r.status })))) : soft("Nothing has run yet."));
   };
@@ -1230,15 +1253,16 @@ async function clientPage() {
   const pairing = s.server
     ? card("Server", el("div", { className: "ok", textContent: "Paired with " + s.server.host + (s.server.via === "tailscale" ? ", through Tailscale" : "") }), el("div", { className: "row" }, button("Show recovery key", async () => showKey((await api("GET", "/client/recovery-key")).recovery_key))), keyOut)
     : card("Pair with a server", pairCode.node, recovery.node, el("div", { className: "row" }, button("Pair", async () => { const r = await api("POST", "/client/pair", { code: pairCode.input.value, recovery_key: recovery.input.value }); await clientPage(); main.prepend(card("Recovery key", soft("Save this somewhere off this machine. Without it, encrypted backups cannot be recovered if this machine is lost."), el("code", { textContent: r.recovery_key }))); }, "primary")));
-  const disk = s.server && fileSystem(async () => [
-    ...(await api("GET", "/client/readable")).map(b => { const src = "/client/sources/readable." + b.id; return { id: b.id, name: b.name, note: b.compact ? "Compact" : "Readable", src, archives: packs(b), more: () => browse(b.name, src, clientPage, packs(b)) }; }),
-    { id: "encrypted", name: "Encrypted backups", note: "From every encrypted job", kids: async () => byJob("/client/sources/remote", await api("GET", "/client/sources/remote/snapshots"), () => browse("the server", "/client/sources/remote", clientPage, ["zip", "tar"]), s.jobs.filter(j => j.kind !== "encrypted").map(j => j.name)) }], "This machine's backups on the server");
+  const disk = (s.server || s.cloud) && fileSystem(async () => [
+    ...(!s.server ? [] : await api("GET", "/client/readable")).map(b => { const src = "/client/sources/readable." + b.id; return { id: b.id, name: b.name, note: b.compact ? "Compact" : "Readable", src, archives: packs(b), more: () => browse(b.name, src, clientPage, packs(b)) }; }),
+    ...(s.cloud ? [{ id: "cloud", name: "Cloud storage", note: "Encrypted", kids: async () => byJob("/client/sources/cloud", await api("GET", "/client/sources/cloud/snapshots"), () => browse("cloud storage", "/client/sources/cloud", clientPage, ["zip", "tar"]), s.jobs.filter(j => j.kind !== "cloud").map(j => j.name)) }] : []),
+    s.server && { id: "encrypted", name: "Encrypted backups", note: "From every encrypted job", kids: async () => byJob("/client/sources/remote", await api("GET", "/client/sources/remote/snapshots"), () => browse("the server", "/client/sources/remote", clientPage, ["zip", "tar"]), s.jobs.filter(j => j.kind !== "encrypted").map(j => j.name)) }].filter(Boolean), "This machine's backups");
   const tabs = tabbed([
     ["overview", "Overview", tiles, el("div", { className: "four" }, s.server && card("What uses the space", space, shares), s.server && card("Space used over time", graph), card("Recent days", month), card("How long the latest backup took", times))],
     ...(disk ? [["explorer", "Explorer", disk.node]] : []),
     ["jobs", "Jobs", card("Backup jobs", el("div", { className: "row top" }, button("Add a job", addPage, "primary"), s.server && button("Browse all backups", allBackups)), jobs), spread(s.server && s.jobs.some(j => j.kind === "encrypted") && oldCard(s), copyCard)],
     ["history", "History", card("History", el("div", { className: "wide" }, runs))],
-    ["settings", "Settings", spread(s.server && pairing, await databaseCard(), await speedCard(), await tailnetCard("client", clientPage), await monitorCard(), await alertsCard(), await twoStepCard(), roleCard(state))]], id => disk && disk.shown(id === "explorer"));
+    ["settings", "Settings", spread(s.server && pairing, await cloudCard(), await databaseCard(), await speedCard(), await tailnetCard("client", clientPage), await monitorCard(), await alertsCard(), await twoStepCard(), roleCard(state))]], id => disk && disk.shown(id === "explorer"));
   main.replaceChildren(tabs.bar, trouble, live.node, s.server ? "" : pairing, ...tabs.panels);
   tabs.start();
   if (s.server) measure().catch(() => {});
