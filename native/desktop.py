@@ -123,7 +123,6 @@ def only_our_certificate(webview):
         edge.EdgeChrome.on_certificate_error = decide
         return
     import AppKit
-    import objc
     import Security
     from webview.platforms import cocoa
 
@@ -136,7 +135,7 @@ def only_our_certificate(webview):
             return handler(AppKit.NSURLSessionAuthChallengeUseCredential, AppKit.NSURLCredential.credentialForTrust_(trust))
         handler(AppKit.NSURLSessionAuthChallengeCancelAuthenticationChallenge, None)
 
-    class OurDownloads(cocoa.BrowserView.DownloadDelegate, protocols=[objc.protocolNamed("WKDownloadDelegate")]):
+    class OurDownloads(cocoa.BrowserView.DownloadDelegate):  # naming the protocol here would break the handlers
         def download_didReceiveAuthenticationChallenge_completionHandler_(self, download, challenge, handler):
             answer(challenge, handler)
 
@@ -152,7 +151,11 @@ def only_our_certificate(webview):
             except Exception:
                 traceback.print_exc()  # macOS would hide it
                 place = None
-            handler(AppKit.NSURL.fileURLWithPath_(place) if place else None)
+            try:
+                handler(AppKit.NSURL.fileURLWithPath_(place) if place else None)
+            except Exception:
+                traceback.print_exc()
+                raise
 
         def download_didFailWithError_resumeData_(self, download, error, data):
             if error.code() != -999:  # cancelled
@@ -289,7 +292,8 @@ class Tray:
 
     def open(self, code=""):
         if not tell("window", "show " + code):
-            self.window = subprocess.Popen(command("--window", *(["--code", code] if code else [])))
+            # Not as an argument, which other users of the computer could see.
+            self.window = subprocess.Popen(command("--window"), env={**os.environ, "HUB_CODE": code})
 
     def run(self):
         try:
@@ -375,7 +379,7 @@ def main():
     a, _ = p.parse_known_args()  # a Mac can add its own
     if sys.stdout is None or FROZEN:  # no console to write to
         sys.stdout = sys.stderr = open(os.path.join(folder(), "window.txt" if a.window else "tray.txt"), "w", buffering=1, encoding="utf-8")
-    code = a.code or ("" if a.window else setup_code())
+    code = a.code or (os.environ.pop("HUB_CODE", "") if a.window else setup_code())
     if a.window:
         return show_window(code)
     if tell("tray", "hello" if a.tray else "open " + code):

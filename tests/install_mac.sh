@@ -10,6 +10,7 @@ install
 sleep 20; screencapture -x screens/window.png || true
 cat "$mine"/*.txt || true
 n=$(count); open -a /Applications/BackUpHub.app; sleep 8; m=$(count); ps ax | grep "[B]ackUpHub.app" || true
+! ps axww | grep "[B]ackUpHub.app" | grep -q -- --code
 echo "processes: $n, then $m"; [ "$n" -ge 2 ]; [ "$m" = "$n" ]
 [ ! -e "$mine/setup-code" ]
 install; sleep 5
