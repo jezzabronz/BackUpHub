@@ -33,11 +33,11 @@ jobs:
           export PATH="$PWD/$(dirname "$(find tools -name 'rest-server*' -type f | head -1)"):$PWD/build:$PATH"
           python -W ignore tests/native_check.py dist/backuphub/backuphub
       - name: Install it on Windows
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/install_windows.ps1
       - name: Install it on a Mac
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: bash tests/install_mac.sh
       - uses: actions/upload-artifact@v4
         if: always()

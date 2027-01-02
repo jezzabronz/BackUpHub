@@ -181,8 +181,8 @@ const DESKTOP = navigator.userAgent.includes("BackUpHub desktop");
 if (DESKTOP) document.addEventListener("click", e => { const a = e.target.closest?.("a[href^='/api/']"); if (a && !a.target) a.download = ""; }, true);
 
 function signIn(state) {
-  const code = field(DESKTOP ? "Setup code (run the installer again to have it filled in)" : "Setup code (shown in the container log)", { autocomplete: "off" });
   const given = location.hash.match(/^#setup=([0-9a-f]+)$/);  // the installer passes it on
+  const code = field(given ? "Setup code (filled in for you)" : DESKTOP ? "Setup code (run the installer again to have it filled in)" : "Setup code (shown in the container log)", { autocomplete: "off" });
   if (given) { code.input.value = given[1]; history.replaceState(null, "", "/"); }
   const pw = field(state.setup_needed ? "Choose a password (12 characters or more)" : "Password", { type: "password", autocomplete: state.setup_needed ? "new-password" : "current-password" });
   const second = field("Code from your authenticator app, or a spare code", { autocomplete: "one-time-code", inputMode: "text" }), ask = el("div", { hidden: true }, ...second.node);

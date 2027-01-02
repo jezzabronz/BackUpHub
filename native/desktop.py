@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
+import traceback
 import urllib.request
 from multiprocessing.connection import Client, Listener
 
@@ -141,12 +141,17 @@ def only_our_certificate(webview):
             answer(challenge, handler)
 
         def download_decideDestinationUsingResponse_suggestedFilename_completionHandler_(self, download, response, name, handler):
-            if response.statusCode() != 200:
-                handler(None)
-                return say("The file could not be downloaded. Open BackUpHub again and sign in, then try once more.")
-            place = save_as(name)
-            if place and os.path.exists(place):  # the question about replacing it has been answered
-                os.remove(place)
+            place = None
+            try:
+                if response.statusCode() != 200:
+                    say("The file could not be downloaded. Open BackUpHub again and sign in, then try once more.")
+                else:
+                    place = save_as(str(name))
+                    if place and os.path.exists(place):  # the question about replacing it has been answered
+                        os.remove(place)
+            except Exception:
+                traceback.print_exc()  # macOS would hide it
+                place = None
             handler(AppKit.NSURL.fileURLWithPath_(place) if place else None)
 
         def download_didFailWithError_resumeData_(self, download, error, data):
@@ -197,7 +202,8 @@ def show_window(code="", ready=None):
         return
     import webview
     webview.settings["ALLOW_DOWNLOADS"] = True
-    window = webview.create_window("BackUpHub", html=message_page("Starting..."), width=1240, height=860, min_size=(420, 480), text_select=True, background_color="#111111")
+    screen = webview.screens[0]
+    window = webview.create_window("BackUpHub", html=message_page("Starting..."), width=min(1240, int(screen.width * 0.92)), height=min(860, int(screen.height * 0.85)), min_size=(420, 480), text_select=True, background_color="#111111")
 
     def handle(text):
         window.restore()

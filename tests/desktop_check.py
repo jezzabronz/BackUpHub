@@ -39,6 +39,7 @@ def right(window):
         if os.path.exists(target) and os.path.getsize(target):
             break
         time.sleep(0.2)
+    print("folder:", os.listdir(desktop.folder()), window.run_js("location.href + ' ' + document.body.innerText.slice(0, 200)"), flush=True)
     with open(target, encoding="utf-8") as f:
         assert f.read() == os.environ["EXPECT"]
     until(window, "document.querySelector('.tabs') ? 1 : 0", "the page after a download")
@@ -75,6 +76,7 @@ if desktop.WINDOWS:
 else:
     desktop.save_as = lambda name: target
     desktop.say = lambda text: result.append("said: " + text)
+    import faulthandler; faulthandler.enable()
 desktop.show_window(ready=ready)
 print("WINDOW", result, flush=True)
 os._exit(0 if result == ["ok"] else 1)
