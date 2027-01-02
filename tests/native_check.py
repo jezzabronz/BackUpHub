@@ -76,6 +76,7 @@ try:
     assert c.get("/client/files", params={"path": shown(files) + "/../.."}).status_code == 400
     ok(c.post("/client/suggest", json={"paths": [shown(files)]}))
     found = until(lambda: ok(c.get("/client/suggest")), lambda d: d["status"] != "running")
+    assert found["status"] == "ok", found
     assert [f["pattern"] for f in found["found"]] == ["node_modules"], found
     assert c.post("/client/jobs", json={"name": "x", "kind": "readable", "paths": [shown(files)]}).status_code == 400
     client = ok(s.get("/server"))["clients"][0]["id"]

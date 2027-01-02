@@ -71,7 +71,7 @@ def look(root, paths, excludes, skip=(), stop=lambda: False, say=lambda n: None)
         for e in entries:
             folder = e.is_dir(follow_symlinks=False)
             shown = native.shown(e.path)[len(root):]
-            if e.path in skip or already(shown, folder):
+            if e.path in skip or already(shown, folder) or folder and e.is_junction():  # Windows' links to other folders
                 continue
             hit = inside or what(shown, folder)
             if hit and "/" in hit[0] and any(c in hit[0] for c in "*?[\\\n"):
@@ -88,7 +88,7 @@ def look(root, paths, excludes, skip=(), stop=lambda: False, say=lambda n: None)
                 except OSError:
                     continue
                 f = found.setdefault(hit[0], {"pattern": hit[0], "about": hit[1], "bytes": 0, "files": 0, "example": shown})
-                f["bytes"] += s.st_blocks * 512
+                f["bytes"] += native.used(s)
                 f["files"] += 1
     out = sorted((f for f in found.values() if f["bytes"] >= SMALLEST or f["files"] >= 2000), key=lambda f: -f["bytes"])
     return out, whole

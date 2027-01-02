@@ -32,7 +32,7 @@ def tree_size(top):
                         if s.st_ino in seen:
                             continue
                         seen.add(s.st_ino)
-                    total += s.st_blocks * 512
+                    total += native.used(s)
         except OSError:
             continue
     return total
@@ -61,9 +61,9 @@ def added_size(new, old):
                         if same:
                             shared.add(s.st_ino)
                         else:
-                            fresh[s.st_ino] = s.st_blocks * 512
+                            fresh[s.st_ino] = native.used(s)
                         continue
-                    total += s.st_blocks * 512
+                    total += native.used(s)
         except OSError:
             continue
     return total + sum(n for ino, n in fresh.items() if ino not in shared)
@@ -79,7 +79,7 @@ def trash_size(top):
             except OSError:
                 continue
             n, size = names.get(s.st_ino, (s.st_nlink, 0))
-            names[s.st_ino] = (n - 1, s.st_blocks * 512)
+            names[s.st_ino] = (n - 1, native.used(s))
     for other_names, size in names.values():
         total += size if other_names <= 0 else 0
     return total

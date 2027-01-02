@@ -41,6 +41,11 @@ def space(path):
     return u.total, u.free
 
 
+def used(s):
+    """The space that a file takes on the disk. Windows only tells its length."""
+    return s.st_blocks * 512 if hasattr(s, "st_blocks") else s.st_size
+
+
 def python(script, *args):
     """How to run one of our own scripts in a process of its own. When packed for Windows or a Mac there is no Python."""
     if getattr(sys, "frozen", False):
