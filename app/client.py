@@ -18,7 +18,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import alerts, cloud, copies, databases, forecast, monitor, native, places, proof, rescue, speed, suggest, thin, tunnel, unusual
+from . import alerts, cloud, copies, databases, forecast, monitor, native, places, proof, rescue, speed, suggest, thin, tray, tunnel, unusual
 from .browser import Browser, guarded
 from .compact import END, PREFIX, Compact
 from .core import DB, restart
@@ -945,6 +945,12 @@ def build(data, require, port, web_cert_path):
         return out
     extra = [rescue.Rescue(browser, engine_for, restorable).router(require)] if rescue.ON else []
 
+    asked = set()  # jobs to run once as soon as there is time, from the tray icon
+
+    def run_all():
+        asked.update(r["id"] for r in db.q("SELECT id FROM jobs"))
+        return bool(asked)
+
     def scheduler():
         while not stopping.wait(5):
             try:
@@ -953,8 +959,8 @@ def build(data, require, port, web_cert_path):
                     due, _ = around(Schedule(**j["schedule"]), datetime.datetime.now())
                     last = db.q("SELECT max(started) AS t FROM runs WHERE job=?", j["id"])[0]["t"] or 0
                     # A run missed while this machine was off, or busy, starts as soon as it can.
-                    if due and due.timestamp() > max(last, j["schedule_set"]):
-                        launch(j)
+                    if (j["id"] in asked or due and due.timestamp() > max(last, j["schedule_set"])) and launch(j) is not None:
+                        asked.discard(j["id"])
             except Exception as e:
                 print(f"Scheduler problem: {e!r}", flush=True)
 
@@ -985,4 +991,6 @@ def build(data, require, port, web_cert_path):
         route.forget()
         wake.set()
 
+    if native.ON:
+        extra.append(tray.router(status, run_all))
     return [ui, *extra, messages.router(require), tailnet.router(require, moved), *monitor.routers(db, require, "client", port, web_cert_path, status)], stop
