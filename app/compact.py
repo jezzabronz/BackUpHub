@@ -51,6 +51,8 @@ class Compact(Restic):
     def __init__(self, repo, uid, **options):
         super().__init__(repo, None, **options)
         self.uid, self.known = uid, {}
+        # Deleting needs the repository to itself, and something else may be reading it just then. So wait for a turn.
+        self.base += ["--retry-lock", "10m"]
 
     def everything(self):
         return super().snapshots()

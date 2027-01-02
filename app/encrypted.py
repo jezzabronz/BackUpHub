@@ -176,7 +176,7 @@ class Restic:
 
     def delete(self, snapshots):
         """Deletes these for good and frees their space. Only works on the server, because clients may only add."""
-        self._run("forget", "--prune", *[_id(s) for s in snapshots if s != "latest"])
+        self._run("forget", "--prune", "--retry-lock", "10m", *[_id(s) for s in snapshots if s != "latest"])
 
     def forget(self, snapshot):
         if snapshot == "latest":
