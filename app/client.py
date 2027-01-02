@@ -18,7 +18,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import alerts, copies, databases, forecast, monitor, places, proof, speed, suggest, thin, tunnel, unusual
+from . import alerts, cloud, copies, databases, forecast, monitor, places, proof, speed, suggest, thin, tunnel, unusual
 from .browser import Browser, guarded
 from .compact import END, PREFIX, Compact
 from .core import DB, restart
@@ -57,13 +57,16 @@ class Look(BaseModel):
     excludes: list[str] = Field(default=[], max_length=1000)
 
 
+SECRET = ("encrypted", "cloud")  # the server must not learn what is in these
+
+
 class DockerAccess(BaseModel):
     docker: bool
 
 
 class Job(BaseModel):
     name: str = Field(min_length=1, max_length=60)
-    kind: Literal["encrypted", "compact", "readable", "copies"]
+    kind: Literal["encrypted", "compact", "readable", "copies", "cloud"]
     paths: list[str] = []  # not used by copies, which are of the server on this machine
     excludes: list[str] = []
     schedule: Schedule = Schedule()
@@ -108,6 +111,13 @@ def build(data, require, port, web_cert_path):
             raise HTTPException(409, "Pair with a server first")
         return Restic(f"rest:https://{s['id']}:{s['password']}@{s['host']}:{s['store_port']}/{s['id']}/",
                       db.get("key"), cert, os.path.join(data, "cache"), proxy=route.url())
+
+    def in_cloud():
+        place = db.get("cloud")
+        if not place:
+            raise HTTPException(409, "Set up cloud storage under Settings first")
+        return cloud.Cloud(place, os.path.join(data, "cache"), route.slow_url(), route.bucket.rate())
+    route.cloud = lambda: db.get("cloud") and cloud.host(db.get("cloud"))
 
     def compact(uid):
         s = db.get("server")
@@ -178,6 +188,8 @@ def build(data, require, port, web_cert_path):
     def engine(j):
         if j["kind"] == "encrypted":
             return restic()
+        if j["kind"] == "cloud":
+            return in_cloud()
         if j["kind"] == "compact":
             return compact(j["uid"])
         if j["kind"] == "readable":
@@ -212,11 +224,11 @@ def build(data, require, port, web_cert_path):
             return
         # The patterns are only for the server to suggest when someone there cleans up old backups. Those of encrypted jobs
         # stay here, because they can name files and folders that the server must not know about.
-        more = {r["id"]: {"uid": r["uid"], "excludes": [] if r["kind"] == "encrypted" else json.loads(r["excludes"])} for r in db.q("SELECT id, uid, kind, excludes FROM jobs")}
+        more = {r["id"]: {"uid": r["uid"], "excludes": [] if r["kind"] in SECRET else json.loads(r["excludes"])} for r in db.q("SELECT id, uid, kind, excludes FROM jobs")}
 
         def told(j):
             """Problems with an encrypted job can name its files, which the server must not know."""
-            if j["kind"] != "encrypted":
+            if j["kind"] not in SECRET:
                 return j
             return {**j, "message": "See that machine's own page" if j["message"] else "",
                     "proof": j["proof"] and {**j["proof"], "message": "" if j["proof"]["ok"] else "See that machine's own page"}}
@@ -247,11 +259,14 @@ def build(data, require, port, web_cert_path):
 
     def status():
         jobs, s = all_jobs(), db.get("server")
+        cleaned = db.get("cloud-thin") or {}
         out = {"jobs": jobs, "problems": monitor.job_problems(jobs) + tailnet.problems(), "server": None, "storage": None}
         for r in watch.waiting(""):
             name = next((j["name"] for j in db.q("SELECT name, uid FROM jobs") if j["uid"] == r["src"]), None)
             if name:
                 out["problems"].append(unusual.sentence(name, r) + ". Old encrypted backups are kept until you have looked. Open it under Jobs")
+        if cleaned.get("error"):
+            out["problems"].append("Old backups in cloud storage could not be deleted: " + cleaned["error"])
         if s:
             connected = time.time() - contact["ok_at"] <= monitor.CONTACT_GRACE
             out["server"] = {"address": s["host"], "connected": connected, "last_contact": contact["ok_at"] or None}
@@ -362,7 +377,7 @@ def build(data, require, port, web_cert_path):
                 skip += places.seen_under(browser.root, kept)  # other machines' backups, which have a copy job of their own
             check_in()  # the quota may have changed a moment ago
             for _ in range(3):
-                if contact["error"] and route.needed():
+                if j["kind"] != "cloud" and contact["error"] and route.needed():
                     stopping.wait(4)  # Tailscale may be starting, or the server may have moved
                     check_in()
             problems = []
@@ -385,6 +400,10 @@ def build(data, require, port, web_cert_path):
                     summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"], skip=skip, root=browser.root)
                     notice(j, summary)
                 snapshot = summary["snapshot_id"]
+            elif j["kind"] == "cloud":
+                summary, warnings = engine(j).backup(paths, j["excludes"], on_progress, tag=j["name"], skip=skip, root=browser.root)
+                notice(j, summary)
+                snapshot = summary["snapshot_id"]
             elif j["kind"] == "copies":
                 warnings = send_copies(run)
             else:
@@ -396,6 +415,8 @@ def build(data, require, port, web_cert_path):
             status, message = ("warning" if warnings else "ok"), "\n".join(warnings[:50])
             if snapshot and proof_due(j):
                 prove(j, snapshot, run)
+            if j["kind"] == "cloud":
+                tidy_cloud(run)
             if j["kind"] == "encrypted" and db.get("thin_auto"):
                 delete_old(run)
         except Exception as e:
@@ -406,6 +427,25 @@ def build(data, require, port, web_cert_path):
         db.q("UPDATE runs SET finished=?, status=?, snapshot=?, message=? WHERE id=?",
              time.time(), status, snapshot, message, run)
         wake.set()
+
+    def tidy_cloud(run=None):
+        """Deletes old backups from the cloud, at most once a day. What goes wrong is a problem of its own."""
+        last, keep = db.get("cloud-thin") or {}, Keep(**(db.get("cloud-keep") or {}))
+        try:
+            e = in_cloud()
+            if keep.enabled and not watch.waiting("") and time.time() - last.get("at", 0) > cloud.AGAIN:
+                marked = db.get("cloud-pins") or {}
+                old = [i for i in old_snapshots(e.listing(outside), keep) if i not in marked]
+                if old:
+                    if run:
+                        progress[run] = {"counting": False, "bytes_done": 0, "bytes_total": 0, "files_done": 0, "files_total": 0, "seconds_left": None,
+                                         "percent": None, "current": [], "step": f"Deleting {len(old)} old backups from the cloud"}
+                    e.delete(old)
+                    last = {"at": time.time(), "count": len(old)}
+            db.set("cloud-size", e.stored())
+            db.set("cloud-thin", {**last, "error": None})
+        except Exception as x:
+            db.set("cloud-thin", {**last, "error": str(getattr(x, "detail", None) or x or type(x).__name__)[:500]})
 
     def old_backups():
         """(what the server says about deleting, ids to delete, how many there are)"""
@@ -461,12 +501,67 @@ def build(data, require, port, web_cert_path):
     def overview():
         s, now = db.get("server"), status()
         quota = now["storage"] if (now["storage"] or {}).get("quota") else None
-        return {"full_in": forecast.words(forecast.days_left(ask_usage(), quota["total"])) if quota else None, "can_pin": bool((contact["reply"] or {}).get("pins")), "status": {j["id"]: j for j in now["jobs"]}, "unusual": [r["src"] for r in watch.waiting("")], "has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "can_compact": bool((contact["reply"] or {}).get("compact")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
+        return {"full_in": forecast.words(forecast.days_left(ask_usage(), quota["total"])) if quota else None, "can_pin": bool((contact["reply"] or {}).get("pins")), "cloud": bool(db.get("cloud")), "status": {j["id"]: j for j in now["jobs"]}, "unusual": [r["src"] for r in watch.waiting("")], "has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "can_compact": bool((contact["reply"] or {}).get("compact")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
                          for r in db.q("SELECT * FROM runs ORDER BY id DESC LIMIT 50")],
                 "recent": db.q("SELECT job, started, finished, status FROM runs WHERE started>? ORDER BY id DESC LIMIT 1500", time.time() - 14 * 86400)}
+
+    @ui.get("/client/cloud")
+    def show_cloud():
+        place = db.get("cloud")
+        return {"place": place and {k: place[k] for k in ("url", "bucket", "folder", "region", "key_id")}, "keep": Keep(**(db.get("cloud-keep") or {})),
+                "size": db.get("cloud-size"), "last": db.get("cloud-thin"), "paired": bool(db.get("server"))}
+
+    @ui.put("/client/cloud")
+    def set_cloud(body: cloud.Place):
+        old = db.get("cloud") or {}
+        new = body.model_dump()
+        given = (new.pop("recovery_key") or "").strip()
+        same = all(old.get(k) == new[k] for k in ("url", "bucket", "folder"))
+        if not new["secret"]:
+            # A saved secret only goes to the address that it was entered for.
+            if old.get("url") != new["url"] or old.get("key_id") != new["key_id"]:
+                raise HTTPException(422, "Enter the secret key")
+            new["secret"] = old["secret"]
+        if old and not same and db.q("SELECT 1 FROM jobs WHERE kind='cloud'"):
+            raise HTTPException(409, "Jobs are using this storage. Delete them, or change where they are stored, first")
+        new["key"] = given or (same and old["key"]) or db.get("key") or secrets.token_urlsafe(32)
+        if not busy.acquire(blocking=False):
+            raise HTTPException(409, "A backup is running. Try again when it is done")
+        try:
+            if given:
+                try:
+                    cloud.Cloud(new).check_connection()  # never start new backups with a mistyped key
+                except ResticError as e:
+                    raise HTTPException(400, "That recovery key does not open the backups there" if e.code == 12 else "There are no backups in that folder" if e.code == 10 else str(e)) from None
+            found = guarded(cloud.Cloud(new).prepare)
+            db.set("cloud", new)
+            if not db.get("key"):
+                db.set("key", new["key"])
+            if not same:
+                db.q("DELETE FROM settings WHERE k IN ('cloud-pins','cloud-size','cloud-thin')")
+        finally:
+            busy.release()
+        return {"found": found, "recovery_key": new["key"]}
+
+    @ui.put("/client/cloud/keep")
+    def keep_in_cloud(body: Keep):
+        db.set("cloud-keep", body.model_dump())
+        return {"ok": True}
+
+    @ui.get("/client/cloud/recovery-key")
+    def cloud_key():
+        return {"recovery_key": (db.get("cloud") or {}).get("key")}
+
+    @ui.delete("/client/cloud")
+    def leave_cloud():
+        """Forgets the storage. What is in it stays."""
+        if db.q("SELECT 1 FROM jobs WHERE kind='cloud'"):
+            raise HTTPException(409, "Jobs are using this storage. Delete them, or change where they are stored, first")
+        db.q("DELETE FROM settings WHERE k IN ('cloud','cloud-pins','cloud-size','cloud-thin')")
+        return {"ok": True}
 
     @ui.get("/client/databases")
     def show_databases():
@@ -685,7 +780,9 @@ def build(data, require, port, web_cert_path):
     def check(body, old=None):
         if old and (old["kind"] == "copies") != (body.kind == "copies"):
             raise HTTPException(400, "This job cannot be changed to that kind. Add a new one")
-        if body.kind != "encrypted" and (contact["reply"] or {}).get("encrypted_only"):
+        if body.kind == "cloud" and not db.get("cloud"):
+            raise HTTPException(409, "Set up cloud storage under Settings first")
+        if body.kind not in SECRET and (contact["reply"] or {}).get("encrypted_only"):
             raise HTTPException(400, "The server only accepts encrypted backups from this machine")
         if body.kind == "copies":
             if not server_data:
@@ -750,6 +847,8 @@ def build(data, require, port, web_cert_path):
     def engine_for(src):
         if src == "remote":
             return restic()
+        if src == "cloud":
+            return in_cloud()
         if re.fullmatch(rf"readable\.{PREFIX}[0-9a-f]{{8}}", src):
             return compact(src.partition(PREFIX)[2])
         if re.fullmatch(r"readable\.[0-9a-f]{8}", src):
@@ -759,8 +858,8 @@ def build(data, require, port, web_cert_path):
         return engine(job_row(int(src)))
 
     def snapshots_for(src):
-        if src == "remote":
-            return restic().listing(browser.outside)
+        if src in ("remote", "cloud"):
+            return engine_for(src).listing(browser.outside)
         if not src.isdecimal():
             return engine_for(src).listing()
         j = job_row(int(src))
@@ -771,7 +870,7 @@ def build(data, require, port, web_cert_path):
         if j["kind"] == "readable":
             return [{**n, "name": j["name"]} for n in engine(j).listing()] if any(
                 b["id"] == j["uid"] for b in readable_backups()) else []
-        kept = {s["id"] for s in restic().snapshots()}  # some may have been deleted on the server
+        kept = {s["id"] for s in engine(j).snapshots()}  # some may have been deleted on the server
         return [{"id": r["snapshot"], "time": r["started"], "name": j["name"], "paths": j["paths"], "status": r["status"]}
                 for r in db.q("SELECT * FROM runs WHERE job=? AND snapshot IS NOT NULL ORDER BY id DESC", j["id"]) if r["snapshot"] in kept]
 
@@ -784,12 +883,27 @@ def build(data, require, port, web_cert_path):
         j = job_row(int(src)) if src.isdecimal() else {"kind": "", "uid": ""}
         return {"encrypted": "", "compact": PREFIX + j["uid"], "readable": j["uid"]}.get(j["kind"], "-")
 
+    def of_cloud(src):
+        return src == "cloud" or src.isdecimal() and job_row(int(src))["kind"] == "cloud"
+
     def with_pins(src):
+        if of_cloud(src):
+            marked = db.get("cloud-pins") or {}
+            return [{**s, "pinned": marked.get(s["id"])} for s in snapshots_for(src)]
         marked = (ask_server("/api/agent/pins") or {}).get(pin_source(src), {})
         return [{**s, "pinned": marked.get(s["id"])} for s in snapshots_for(src)]
 
     @ui.put("/client/sources/{src}/pin")
     def pin(src: str, body: Pin):
+        if of_cloud(src):
+            marked = db.get("cloud-pins") or {}
+            marked.pop(body.snapshot, None)
+            if body.keep:
+                if not any(s["id"] == body.snapshot for s in guarded(snapshots_for, src)):
+                    raise HTTPException(404, "No such backup")
+                marked[body.snapshot] = body.note
+            db.set("cloud-pins", marked)
+            return {"ok": True}
         with on_server() as c:
             r = c.put("/api/agent/pins", json={"src": pin_source(src), **body.model_dump()})
         if r.status_code != 200:

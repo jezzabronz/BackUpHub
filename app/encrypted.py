@@ -8,7 +8,9 @@ import subprocess
 
 
 class ResticError(Exception):
-    pass
+    def __init__(self, text="", code=None):
+        super().__init__(text)
+        self.code = code  # restic's own: 10 is no storage there, 12 is a wrong password
 
 
 @contextlib.contextmanager
@@ -47,7 +49,7 @@ class Restic:
                 err = err.decode(errors="replace")
             raise ResticError(f"Storage did not respond in {timeout}s. {err.strip()}") from None
         if p.returncode:
-            raise ResticError(p.stderr.strip() or f"restic exited with {p.returncode}")
+            raise ResticError(p.stderr.strip() or f"restic exited with {p.returncode}", p.returncode)
         return p.stdout
 
     def init(self):

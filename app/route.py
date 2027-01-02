@@ -22,6 +22,7 @@ class Route:
         """server() gives {host, port, store_port, tail, fingerprint}, or None when not paired. limit() is how
         many bytes a second may be sent now, or None."""
         self.bucket, self.limited = Bucket(limit), lambda: False
+        self.cloud = lambda: None  # (host, port) of cloud storage, which may be slowed down too
         self.server, self.tailnet = server, tailnet
         self.trial = None  # a server that is being paired with
         self.via, self.found_at, self.lock = None, 0, threading.Lock()
@@ -38,6 +39,13 @@ class Route:
         """Where programs should send their requests to this server, or None to connect by themselves."""
         if not self.needed() and not (self.target() and self.limited()):
             return None
+        return self._started()
+
+    def slow_url(self):
+        """The same for cloud storage, which is only in here when there is a speed limit."""
+        return self._started() if self.limited() else None
+
+    def _started(self):
         with self.lock:
             if not self.proxy:
                 self.proxy = socketserver.ThreadingTCPServer(("127.0.0.1", 0), self._handler())
@@ -103,10 +111,15 @@ class Route:
                     head += more
                 t, line = route.target(), head.split(b"\r\n")[0].decode(errors="replace").split()
                 allowed = [f"{t['host']}:{p}" for p in (t["port"], t["store_port"]) if p] if t else []
-                if len(line) != 3 or line[0] != "CONNECT" or line[1] not in allowed:
+                name, _, port = line[1].rpartition(":") if len(line) == 3 else ("", "", "")
+                cloud = route.cloud()
+                # Some put the name of the bucket in front of their own.
+                outside = bool(cloud) and port == str(cloud[1]) and (name == cloud[0] or name.endswith("." + cloud[0]))
+                if len(line) != 3 or line[0] != "CONNECT" or not (outside or line[1] in allowed):
                     return self.request.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 try:
-                    far = route.open(int(line[1].rpartition(":")[2]))
+                    far = socket.create_connection((name, int(port)), 30) if outside else route.open(int(port))
+                    far.settimeout(None)
                 except OSError:
                     return self.request.sendall(b"HTTP/1.1 502 Cannot reach the server\r\n\r\n")
                 with far:

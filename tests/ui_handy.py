@@ -139,6 +139,16 @@ try:
         tab(c, "Settings")
         expect(box(c, "Speed limit").get_by_label("At most, in megabits a second")).to_have_value("50")
         assert not problems, problems
+        # Cloud storage cannot be reached from here, and the page has to say so in plain words.
+        far = box(c, "Cloud storage")
+        far.get_by_text("Set it up").click()
+        for label, text in (("Endpoint", "http://127.0.0.1:9"), ("Bucket", "mybucket"), ("Key ID", "me"), ("Secret key", "sesame")):
+            far.get_by_label(label, exact=True).fill(text)
+        c.screenshot(path=f"{SHOTS}/handy-cloud.png", full_page=True)
+        fits(c, "the cloud settings")
+        far.get_by_role("button", name="Connect").click()
+        expect(c.get_by_text("Nothing answers at that address")).to_be_visible(timeout=40000)
+        problems[:] = [x for x in problems if "400" not in x]
         # Two-step sign-in
         two = box(c, "Two-step sign-in")
         two.get_by_label("Your password").fill(PW)
