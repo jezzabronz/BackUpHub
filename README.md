@@ -14,6 +14,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Live progress**: a progress bar and the file being backed up right now.
 - **Browse and restore from either machine**, as normal files and folders in the **Explorer** tab. Photos, videos, PDFs and text open in the page, with arrows to the next one. Text that has an older version can be compared with it, line by line. If the client dies, the server's page has a full recovery guide.
 - **Windows and Intel Mac clients**, without Docker. Newer Macs are coming later.
+- **Whole-machine restore** of a Linux machine onto an empty disk, from a USB stick.
 - **Remote clients**: back up from another network through Tailscale, built in, with no router ports to open.
 - **Servers can back up to other servers**, and one machine can be a server and a client at once.
 - **Quotas and graphs**: give each client its own share of the disk, and see what each backup uses, how it grows, and how recent backups went.
@@ -420,6 +421,7 @@ Open the server's page and choose **Recovery**. In short:
 
 - **A few files:** open **Clients**, choose **Browse** beside **Encrypted backups**, enter the recovery key and download them.
 - **Everything, to a disk or share:** mount it on the server under `/mnt`, then use **Restore everything**.
+- **Put the whole Linux machine back on an empty disk:** see [The rescue stick](#the-rescue-stick).
 - **A new machine:** install the client on it, choose **Replace this machine** on the server, and pair it using that code and the recovery key.
 - **The server's system disk died:** install BackUpHub again, choose **Store backups for other machines**, and pick the same disk and folder. Existing backups are found automatically.
 - **Without BackUpHub:** readable backups are normal folders under `readable` in the storage folder. Encrypted ones are ordinary restic repositories, and the recovery key is the password. Compact ones are in the folders that end in `-compact`. They have no password, so add `--insecure-no-password` to each restic command (version 0.17 or newer), and use `latest` in place of `latest:/host`.
@@ -430,6 +432,31 @@ sudo restic -r /path/to/backup-disk/backuphub/CLIENT_ID restore latest:/host --t
 ```
 
 `latest` is the newest backup of any job. With several jobs, use an ID from the `snapshots` list instead.
+
+### The rescue stick
+
+It puts a whole Linux machine, with its system, programs, settings and files, on a new disk, without installing Linux first. This only works if you made a whole-machine backup before.
+
+**Prepare now:**
+
+1. On the client, choose **Add a job**, **Encrypted** or **Compact**, and then **Whole machine**. It picks the whole system and leaves out what is made again by itself, such as Docker's images. Other disks are left out too, so give them a job of their own.
+2. Save the recovery key somewhere else.
+3. Download `backuphub-rescue.iso` from the [newest release](https://github.com/jezzabronz/BackUpHub/releases/latest). Put it on a USB stick with [balenaEtcher](https://etcher.balena.io) or Rufus (choose **DD image** if it asks). This deletes what is on the stick.
+
+**When the machine is lost:**
+
+1. Connect the machine to your router with a cable, and start it from the stick. Turn off **Secure Boot** in its settings first, as the stick is not signed.
+2. The screen shows an address and a setup code. Open the address on another computer or a phone.
+3. Connect it to your backups. On the server's page, choose **Replace this machine** beside the lost one, and paste the code together with the recovery key. For cloud storage, open **Settings**, then **Cloud storage**.
+4. Choose the date and the disk, and type `ERASE`. Nothing on any disk is changed before that.
+5. Choose **Restart** and take the stick out. Then pair the machine with the server once more, with a new code from **Replace this machine**.
+
+- The new disk gets one ext4 partition, whatever the old one had. Old RAID, LVM, ZFS and disk encryption are not made again. The disk can be smaller than the old one if everything fits.
+- Disks that are not connected no longer stop the machine from starting.
+- It starts with new (UEFI) and old (BIOS) firmware. Keep Secure Boot off.
+- It is for ordinary PCs and servers (amd64) that start with GRUB and keep their kernel in `/boot`, such as Debian and Ubuntu. Only Debian is tested, in a virtual machine, so try yours on a spare disk before you need it.
+- Docker fetches its images again when you start your containers with `docker compose up -d`. Their volumes are restored.
+- Databases that were in use are restored as they were at that moment. See [Databases](#databases) for safe copies.
 
 ## Updating
 
@@ -513,6 +540,7 @@ tests/databases.sh  # safe copies of real databases in throwaway containers
 tests/ha.sh         # integration and alerts in a throwaway Home Assistant
 tests/tailnet.sh    # remote clients, with a throwaway Tailscale control server
 python tests/native_check.py PROGRAM  # the packed client, on Windows or a Mac, after native/build.py
+tests/rescue.sh     # backs up, loses and restores a whole machine in virtual machines, with the real stick
 tests/install.sh    # the real docker-compose.yml; only where BackUpHub is not installed
 ```
 

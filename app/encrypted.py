@@ -181,7 +181,7 @@ class Restic:
                     except ValueError:
                         messages.append(line.strip())
                         continue
-                    if m.get("message_type") == "status":
+                    if m.get("message_type") in ("status", "summary"):
                         on_progress(m.get("bytes_restored", 0), m.get("total_bytes", 0))
                     elif m.get("message_type") in ("error", "exit_error"):
                         messages.append(line.strip())
