@@ -35,6 +35,12 @@ def other_disks(root, mountinfo):
     return sorted(p for p in out if not any(p.startswith(o + "/") for o in out))
 
 
+def nearly_all(part, message):
+    """Whether a restore that ended with errors still put back almost everything"""
+    done, total = part
+    return total > 0 and done >= 0.98 * total and "no space left" not in message.lower()
+
+
 class Choice(BaseModel):
     src: str = Field(max_length=100)
     snapshot: str = Field(max_length=100)
@@ -126,7 +132,7 @@ class Rescue:
         with self.lock:
             if self.state["status"] == "running":
                 raise HTTPException(409, "It is already running")
-            self.state = {"status": "running", "step": "Starting", "percent": None, "notes": [], "message": "", "started": time.time()}
+            self.state = {"status": "running", "step": "Starting", "percent": None, "notes": [], "missing": False, "message": "", "started": time.time()}
         threading.Thread(target=self._work, args=(body,), daemon=True).start()
 
     def _work(self, body):
@@ -225,8 +231,10 @@ class Rescue:
 
     def _unpack(self, e, snapshot, s, step):
         s.update(step=step, percent=None)
+        part = [0, 0]
 
         def on_progress(done, total):
+            part[:] = done, total
             s["percent"] = min(99, int(100 * done / total)) if total else None
         try:
             if hasattr(e, "unpack"):
@@ -234,9 +242,10 @@ class Rescue:
             else:
                 e.restore(snapshot, "/", TARGET)
         except Exception as x:
-            # One odd file must not stop a machine from coming back, but it has to be said.
-            if not os.path.isdir(os.path.join(TARGET, "etc")) or "no space left" in str(x).lower():
+            # One odd file must not stop a machine from coming back, but it has to be said. Half a machine is a failure.
+            if not nearly_all(part, str(x)):
                 raise
+            s["missing"] = True
             s["notes"].append("Some files could not be restored: " + str(x)[:500])
 
     def _tools(self, at, s, say):

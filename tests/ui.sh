@@ -12,7 +12,9 @@ if [ -n "$2" ]; then one "$2"; exit; fi
 one ui_trust.py & small=$!
 one ui_handy.py & handy=$!
 one ui_photos.py & photos=$!
+one ui_rescue.py & rescue=$!
 one ui_check.py
 wait $small
 wait $handy
 wait $photos
+wait $rescue

@@ -21,6 +21,12 @@ class Rescue(unittest.TestCase):
                                             ("/host/proc", "proc"), ("/host/mnt/usb", "ext4"), ("/host/home/me/remote", "fuse.sshfs"), ("/host/my\\040disk", "xfs"), ("/data", "ext4")))
         self.assertEqual(rescue.other_disks("/host", info), ["/NAS", "/VirtualMachines", "/home/me/remote", "/my disk"])
 
+    def test_half_a_machine_is_a_failure(self):
+        self.assertTrue(rescue.nearly_all([995, 1000], "lchown /x: operation not permitted"))
+        self.assertFalse(rescue.nearly_all([500, 1000], "connection reset"))
+        self.assertFalse(rescue.nearly_all([999, 1000], "write: No space left on device"))
+        self.assertFalse(rescue.nearly_all([0, 0], "Lost the connection part-way"))  # folders do not tell how far they came
+
     def test_what_is_left_out(self):
         out = leaveout.matcher(rescue.LEAVE_OUT)
         for p in ("/proc/1", "/var/lib/docker/overlay2", "/tmp/x", "/swapfile"):

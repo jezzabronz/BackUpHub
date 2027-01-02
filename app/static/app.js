@@ -459,7 +459,7 @@ async function rescueCard(ready) {
   async function follow() {
     for (;;) {
       const { state: s } = await api("GET", "/rescue"), notes = (s.notes || []).map(n => el("div", { className: "warning", textContent: n }));
-      if (s.status === "ok") return fill(el("div", { className: "ok", textContent: "Done. The machine is on its new disk." }), notes, para("Choose Restart, and take the stick out when the screen goes dark. Then pair the machine with the server again: on the server's page, choose Replace this machine once more."), el("div", { className: "row" }, button("Restart", async () => { await api("POST", "/rescue/restart"); fill(para("Restarting. Take the stick out now.")); }, "primary")));
+      if (s.status === "ok") return fill(el("div", s.missing ? { className: "failed", textContent: "The machine is on its new disk, but some files are missing. See below which ones." } : { className: "ok", textContent: "Done. The machine is on its new disk." }), notes, para("Choose Restart, and take the stick out when the screen goes dark. Then pair the machine with the server again: on the server's page, choose Replace this machine once more."), el("div", { className: "row" }, button("Restart", async () => { await api("POST", "/rescue/restart"); fill(para("Restarting. Take the stick out now.")); }, "primary")));
       if (s.status === "failed") return fill(el("div", { className: "failed", textContent: "It did not work: " + s.message }), notes, el("div", { className: "row" }, button("Try again", choose)));
       const bar = el("progress", { max: 100 }); if (s.percent !== null) bar.value = s.percent;
       fill(el("strong", { textContent: s.step }), bar, soft((s.percent !== null ? s.percent + "%. " : "") + "Leave the machine on. Closing this page does no harm."), notes);
@@ -486,7 +486,7 @@ async function rescueCard(ready) {
         follow().catch(e => say(e.message));
       }, "primary")));
   }
-  if (!ready) { fill(para("This machine runs from the rescue stick. First connect it to your backups:"), el("ol", {}, el("li", { textContent: "From a backup server: on the server's page, choose Replace this machine beside the lost one. Paste the code below, with its recovery key." }), el("li", { textContent: "From cloud storage: open Settings, then Cloud storage, and use Open the backups of a machine that was lost." }))); return box; }
+  if (!ready) { fill(para("This machine runs from the rescue stick. First connect it to your backups:"), el("ul", {}, el("li", { textContent: "From a backup server: on the server's page, choose Replace this machine beside the lost one. Paste the code below, with its recovery key." }), el("li", { textContent: "From cloud storage: open Settings, then Cloud storage, and use Open the backups of a machine that was lost." }))); return box; }
   if ((await api("GET", "/rescue")).state.status === "idle") choose().catch(e => fill(el("div", { className: "failed", textContent: e.message }), button("Try again", choose))); else follow().catch(e => say(e.message));
   return box;
 }
