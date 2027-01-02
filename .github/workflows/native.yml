@@ -12,7 +12,7 @@ jobs:
       matrix:
         include:
           - {os: windows-latest, server: windows_amd64.zip}
-          - {os: macos-latest, server: darwin_arm64.tar.gz}
+          - {os: macos-15, server: darwin_arm64.tar.gz}
           - {os: macos-15-intel, server: darwin_amd64.tar.gz}
     runs-on: ${{ matrix.os }}
     defaults: {run: {shell: bash}}
