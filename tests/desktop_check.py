@@ -1,10 +1,29 @@
 """The real window on Windows or a Mac, against a client that runs already. tests/native_check.py starts this.
 Needs HUB_PORT, HUB_CERT, HUB_DESKTOP (a folder for its own things), PASSWORD, LINK (to a file) and EXPECT (what is in it).
-With WRONG=1, HUB_CERT is another certificate, and the page must not open."""
+With FAKE (the start of the names of another .crt and .key) this pretends to be the service with those, and must not get
+a single request, as one could hold the password."""
+import http.server
 import os
+import ssl
 import sys
 import threading
 import time
+
+tried, got = [], []
+if os.environ.get("FAKE"):
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            got.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"<main id=main>Password, please</main>")
+    fake = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(os.environ["FAKE"] + ".crt", os.environ["FAKE"] + ".key")
+    context.sni_callback = lambda *_: tried.append(1)  # somebody connects
+    fake.socket = context.wrap_socket(fake.socket, server_side=True)
+    threading.Thread(target=fake.serve_forever, daemon=True).start()
+    os.environ["HUB_PORT"] = str(fake.server_port)
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "native"))
 import desktop
@@ -26,7 +45,9 @@ def until(window, script, what):
 
 def wrong(window):
     time.sleep(10)
-    assert not window.run_js("document.getElementById('main') ? 1 : 0"), "a page with the wrong certificate was opened"
+    print("fake service: connections", len(tried), "requests", got, flush=True)
+    assert tried, "the window did not even try, so this shows nothing"
+    assert not got, "the window asked a service with the wrong certificate for a page"
 
 
 def right(window):
@@ -48,7 +69,7 @@ def right(window):
 
 def ready(window):
     try:
-        (wrong if os.environ.get("WRONG") else right)(window)
+        (wrong if os.environ.get("FAKE") else right)(window)
         result.append("ok")
     except BaseException as e:
         result.append(repr(e))
@@ -56,7 +77,7 @@ def ready(window):
         window.destroy()
 
 
-if os.environ.get("WRONG"):
+if os.environ.get("FAKE"):
     desktop.ask = lambda *_, **__: {}  # so that only the window itself can notice
 if desktop.WINDOWS:
     from webview.platforms import edgechromium as edge

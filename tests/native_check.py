@@ -133,7 +133,7 @@ try:
     certs.create(os.path.join(t, "wrong.crt"), os.path.join(t, "wrong.key"), "backuphub")
     window = {**os.environ, "HUB_PORT": "9444", "HUB_DESKTOP": os.path.join(t, "desktop"), "PASSWORD": PW, "EXPECT": "version one",
               "LINK": f"/api/client/sources/{jid}/{r['snapshot']}/download?" + str(httpx.QueryParams(path=file))}
-    for more in ({"HUB_CERT": os.path.join(data, "web.crt")}, {"HUB_CERT": os.path.join(t, "wrong.crt"), "WRONG": "1"}):
+    for more in ({"HUB_CERT": os.path.join(data, "web.crt")}, {"HUB_CERT": os.path.join(data, "web.crt"), "FAKE": os.path.join(t, "wrong")}):
         subprocess.run([sys.executable, os.path.join(here, "tests", "desktop_check.py")], env={**window, **more}, check=True, timeout=150)
     print("NATIVE CHECK PASSED")
 except BaseException:
