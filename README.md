@@ -13,6 +13,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Schedules**, set per job in the browser.
 - **Live progress**: a progress bar and the file being backed up right now.
 - **Browse and restore from either machine**, as normal files and folders in the **Explorer** tab. Photos, videos, PDFs and text open in the page, with arrows to the next one. Text that has an older version can be compared with it, line by line. If the client dies, the server's page has a full recovery guide.
+- **Windows and Intel Mac clients**, without Docker. Newer Macs are coming later.
 - **Remote clients**: back up from another network through Tailscale, built in, with no router ports to open.
 - **Servers can back up to other servers**, and one machine can be a server and a client at once.
 - **Quotas and graphs**: give each client its own share of the disk, and see what each backup uses, how it grows, and how recent backups went.
@@ -258,6 +259,36 @@ Clients that are already paired do not need to pair again. Connect both machines
 
 The server still needs an address under **Storage**, even if every client is remote.
 
+### Windows and Mac
+
+A Windows PC or a Mac with an Intel chip can be a client, without Docker. The server still has to run on Linux.
+
+**Macs with an Apple chip (M1 and later) do not work yet.** That version is written but has not passed its tests. To see which chip yours has, open the Apple menu and **About This Mac**.
+
+**Windows 10 or 11:** right-click Start, open **Terminal (Admin)** or PowerShell as administrator, and run:
+
+```powershell
+irm https://raw.githubusercontent.com/jezzabronz/BackUpHub/main/native/install-windows.ps1 | iex
+```
+
+**Mac with an Intel chip:** open Terminal and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jezzabronz/BackUpHub/main/native/install-mac.sh | sudo bash
+```
+
+Then allow it to read your files: open **System Settings**, **Privacy & Security**, **Full Disk Access**, and add the two files that the installer names. Without this, a Mac hides folders such as Documents and Photos from it.
+
+Open `https://localhost:8443` on that computer, enter the setup code that the installer showed, and pair it as usual. It runs in the background from when the computer starts. A backup that was missed while it was off or asleep starts when it is back on.
+
+- The page can only be opened on the computer itself.
+- Use **Compact**, **Encrypted** or **cloud storage**. Normal dated folders are only for Linux clients.
+- On Windows, files that are in use are read from a snapshot of the disk, so open documents and mailboxes are included.
+- Restored files go to `C:\ProgramData\BackUpHub\targets\restored`, or `/Library/Application Support/BackUpHub/targets/restored` on a Mac. Only administrators can open that folder.
+- Away from home, install the normal Tailscale app on the computer. See [Remote clients](#remote-clients) for the server.
+- To update, run the same line again. To remove it, run `$env:BACKUPHUB_REMOVE=1` first on Windows, or end the Mac line in `sudo bash -s remove`.
+- The programs are not signed by Microsoft or Apple, so a virus scanner may ask about them.
+
 ### Server and client on one machine
 
 One machine can store backups for others and also back up to another server. Use this to keep a second copy of your backups somewhere else, or to have two machines back each other up.
@@ -481,6 +512,7 @@ tests/disks.sh      # sharing and compression on Btrfs and XFS; needs --privileg
 tests/databases.sh  # safe copies of real databases in throwaway containers
 tests/ha.sh         # integration and alerts in a throwaway Home Assistant
 tests/tailnet.sh    # remote clients, with a throwaway Tailscale control server
+python tests/native_check.py PROGRAM  # the packed client, on Windows or a Mac, after native/build.py
 tests/install.sh    # the real docker-compose.yml; only where BackUpHub is not installed
 ```
 

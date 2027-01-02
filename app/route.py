@@ -11,6 +11,7 @@ import ssl
 import threading
 import time
 
+from . import native
 from .speed import Bucket
 
 # The first contact between two machines on a tailnet can take several seconds to set up.
@@ -33,7 +34,8 @@ class Route:
 
     def needed(self):
         t = self.target()
-        return bool(t and t.get("tail") and self.tailnet.joined)
+        # Outside Docker, the machine's own Tailscale app can do it.
+        return bool(t and t.get("tail") and (self.tailnet.joined or native.ON))
 
     def url(self):
         """Where programs should send their requests to this server, or None to connect by themselves."""
@@ -57,6 +59,10 @@ class Route:
         self.found_at = 0
 
     def _connect(self, t, via, port, timeout):
+        if via == "tailscale" and not self.tailnet.joined:
+            s = socket.create_connection((t["tail"], port), timeout)
+            s.settimeout(None)
+            return s
         if via == "tailscale":
             return self.tailnet.open(t["tail"], port, timeout)
         s = socket.create_connection((t["host"], port), timeout)

@@ -6,6 +6,8 @@ cache changes during every backup and is not worth keeping, so backups need to k
 import os
 import re
 
+from . import native
+
 
 def below(path, folder):
     """What follows folder in path, or None if path is not in it."""
@@ -38,6 +40,8 @@ def candidates(host, folder, mountinfo):
 def seen_under(host, folder):
     if not os.path.isdir(folder):
         return []
+    if native.ON or not os.path.exists("/proc/self/mountinfo"):
+        return [os.path.realpath(folder)]
     with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
         found = candidates(os.path.realpath(host), os.path.realpath(folder), f.read())
     # Another disk may be mounted over the top, so check it really is the same folder.

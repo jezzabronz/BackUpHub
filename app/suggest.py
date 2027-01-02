@@ -2,7 +2,7 @@
 import os
 import time
 
-from . import leaveout
+from . import leaveout, native
 
 SECONDS = 100
 SMALLEST = 20 << 20
@@ -50,7 +50,7 @@ def look(root, paths, excludes, skip=(), stop=lambda: False, say=lambda n: None)
                 return (path if "/" in p else p), about
         if folder:
             try:
-                with open(root + path + "/CACHEDIR.TAG", "rb") as f:
+                with open(native.real(root + path) + "/CACHEDIR.TAG", "rb") as f:
                     if f.read(len(TAG)) == TAG:
                         return path, "A cache, by the program's own label"
             except OSError:
@@ -70,8 +70,8 @@ def look(root, paths, excludes, skip=(), stop=lambda: False, say=lambda n: None)
             continue
         for e in entries:
             folder = e.is_dir(follow_symlinks=False)
-            shown = e.path[len(root):]
-            if e.path in skip or already(shown, folder):
+            shown = native.shown(e.path)[len(root):]
+            if e.path in skip or already(shown, folder) or folder and e.is_junction():  # Windows' links to other folders
                 continue
             hit = inside or what(shown, folder)
             if hit and "/" in hit[0] and any(c in hit[0] for c in "*?[\\\n"):
@@ -88,7 +88,7 @@ def look(root, paths, excludes, skip=(), stop=lambda: False, say=lambda n: None)
                 except OSError:
                     continue
                 f = found.setdefault(hit[0], {"pattern": hit[0], "about": hit[1], "bytes": 0, "files": 0, "example": shown})
-                f["bytes"] += s.st_blocks * 512
+                f["bytes"] += native.used(s)
                 f["files"] += 1
     out = sorted((f for f in found.values() if f["bytes"] >= SMALLEST or f["files"] >= 2000), key=lambda f: -f["bytes"])
     return out, whole

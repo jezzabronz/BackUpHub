@@ -227,7 +227,7 @@ class Tailnet:
 
         @ui.get("/tailnet")
         def show():
-            return {"joined": self.joined, **{k: self.state.get(k) for k in ("connected", "address", "tags", "expires", "needs_login", "error")}}
+            return {"joined": self.joined, "available": bool(shutil.which("tailscaled")), **{k: self.state.get(k) for k in ("connected", "address", "tags", "expires", "needs_login", "error")}}
 
         @ui.post("/tailnet")
         def join(body: Join):

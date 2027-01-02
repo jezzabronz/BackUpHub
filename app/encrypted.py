@@ -5,8 +5,9 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 
-from . import photos
+from . import native, photos
 
 
 class ResticError(Exception):
@@ -44,7 +45,7 @@ class Restic:
     def _run(self, *args, timeout=None):
         try:
             p = subprocess.run([*self.base, *args], env=self.env, capture_output=True,
-                               text=True, timeout=timeout)
+                               encoding="utf-8", timeout=timeout)
         except subprocess.TimeoutExpired as e:
             err = e.stderr or ""
             if isinstance(err, bytes):
@@ -68,9 +69,12 @@ class Restic:
         args = [*self.base, "backup", *options]
         if tag:
             args += ["--tag", tag.replace(",", " ")]
-        for e in [*(re.sub(r"([\\*?\[])", r"\\\1", s) for s in skip), *(root + e if e.startswith("/") else e for e in excludes)]:
+        exact = skip if native.WINDOWS else [re.sub(r"([\\*?\[])", r"\\\1", s) for s in skip]
+        if native.WINDOWS:
+            args.append("--use-fs-snapshot")  # or files that a program has open could not be read
+        for e in [*exact, *(native.pattern(root + e) if e.startswith("/") else e for e in excludes)]:
             args += ["--exclude", e]
-        p = subprocess.Popen([*args, "--", *paths], env=self.env, text=True, cwd=cwd,
+        p = subprocess.Popen([*args, "--", *paths], env=self.env, encoding="utf-8", cwd=cwd,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         summary, messages, counted = None, [], False
         with p, _killed_on_error(p):
@@ -105,7 +109,7 @@ class Restic:
     def listing(self, show_path):
         """Snapshots, newest first, in the form the web page uses."""
         return [{"id": s["id"], "time": datetime.datetime.fromisoformat(s["time"]).timestamp(),
-                 "name": ", ".join(s.get("tags") or []), "paths": [show_path(p) for p in s["paths"]], "status": "ok"}
+                 "name": ", ".join(s.get("tags") or []), "paths": [show_path(native.shown(p)) for p in s["paths"]], "status": "ok"}
                 for s in sorted(self.snapshots(), key=lambda s: s["time"], reverse=True)]
 
     def ls(self, snapshot, path="/"):
@@ -141,12 +145,16 @@ class Restic:
 
     def open_file(self, snapshot, path):
         """Popen whose stdout is the decrypted file. The caller must check its exit code."""
-        return subprocess.Popen([*self.base, "dump", _id(snapshot), path], env=self.env,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return self._dump(_id(snapshot), path)
+
+    def _dump(self, *args):
+        errors = tempfile.TemporaryFile()  # read by browser.why if it fails. A pipe could fill up and stop it
+        p = subprocess.Popen([*self.base, "dump", *args], env=self.env, stdout=subprocess.PIPE, stderr=errors)
+        p.errors_file = errors
+        return p
 
     def open_archive(self, snapshot, path, kind, root=""):
-        return subprocess.Popen([*self.base, "dump", "--archive", kind, f"{_id(snapshot)}:{root}" if root else _id(snapshot),
-                                 path[len(root):] or "/"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return self._dump("--archive", kind, f"{_id(snapshot)}:{root}" if root else _id(snapshot), path[len(root):] or "/")
 
     def restore(self, snapshot, path, target, root=""):
         """root is a leading folder to leave out of the restored layout."""
@@ -163,7 +171,7 @@ class Restic:
 
     def unpack(self, snapshot, target, root, on_progress):
         """Like restore, for everything below root. on_progress(bytes done, total) may raise an exception to stop it."""
-        with subprocess.Popen([*self.base, "restore", f"{_id(snapshot)}:{root}", "--target", target], env=self.env, text=True,
+        with subprocess.Popen([*self.base, "restore", f"{_id(snapshot)}:{root}", "--target", target], env=self.env, encoding="utf-8",
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
             messages = []
             try:

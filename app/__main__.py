@@ -150,7 +150,7 @@ def serve(role, data, port):
         r.headers["Cache-Control"] = "no-store"
         return r
 
-    restart.server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=port, ssl_certfile=crt, ssl_keyfile=key, log_level="warning", ws_ping_timeout=60,
+    restart.server = uvicorn.Server(uvicorn.Config(app, host=os.environ.get("HUB_BIND", "0.0.0.0"), port=port, ssl_certfile=crt, ssl_keyfile=key, log_level="warning", ws_ping_timeout=60,
                                                    timeout_graceful_shutdown=5))  # otherwise an idle browser tab can hold up stopping
     restart.server.run()
     if restart.wanted:

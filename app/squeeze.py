@@ -4,10 +4,14 @@ Identical data is shared on Btrfs and XFS, and new files are compressed on Btrfs
 """
 import collections
 import errno
-import fcntl
 import os
 import stat
 import struct
+
+try:
+    import fcntl
+except ImportError:  # Windows, which is never a server
+    fcntl = None
 
 FIDEDUPERANGE = 0xC0189436
 SMALLEST, STEP = 64 << 10, 16 << 20

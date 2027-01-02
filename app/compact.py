@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 
+from . import native
 from .encrypted import Restic, ResticError
 from .readable import STAMP, _gib, _room
 from .retention import expired
@@ -69,6 +70,8 @@ class Compact(Restic):
         found = self.snapshots()
         parent = ["--parent", max(found, key=_when)["id"]] if found else []
         full = lambda p: on_progress({**p, "current": [root.rstrip("/") + "/" + f.lstrip("/") for f in p["current"]]})
+        if native.WINDOWS:  # a path cannot lead from one drive to another
+            return self.backup(paths, excludes, on_progress, skip=skip, options=[*_tags(name, "job:", self.uid), *parent, "--retry-lock", "30m"])
         return self.backup([os.path.relpath(p, root) for p in paths], excludes, full, skip=skip, root=root.rstrip("/"), cwd=root,
                            options=[*_tags(name, "job:", self.uid), *parent, "--retry-lock", "30m"])
 
