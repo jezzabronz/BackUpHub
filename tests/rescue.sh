@@ -5,6 +5,7 @@ set -e; cd "$(dirname "$0")/.."; app=${1:-backuphub:dev}; w=$(mktemp -d -p "${RU
 trap 'for f in "$w"/*.log; do echo "--- $f"; tail -c 7000 "$f" | tr -cd "\11\12\40-\176"; done; docker logs --tail 30 rescue-server; docker rm -f rescue-server rescue-client >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null' ERR
 bash rescue/build.sh "$app" & docker build -q -t backuphub:machine -f tests/Dockerfile.machine tests >/dev/null & wait %1 && wait %2
 sudo mkdir -p "$w/machine"; id=$(docker create backuphub:machine true); docker export "$id" | sudo tar -x -C "$w/machine"; docker rm "$id" >/dev/null
+sudo rm "$w/machine/.dockerenv"  # or the machine believes that it is a container, and uses no swap
 echo kakapo | sudo tee "$w/machine/etc/marker" >/dev/null; echo machine | sudo tee "$w/machine/etc/hostname" >/dev/null
 # A virtual machine sees this one as 10.0.2.2, and a server has one address, so this one has to answer to it as well.
 sudo ip addr add 10.0.2.2/32 dev lo; mkdir "$w/server" "$w/client" "$w/storage"
