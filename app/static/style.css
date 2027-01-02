@@ -82,3 +82,4 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}td,th{text-align:left;
 @media(max-width:600px){.diff .nr:first-child{display:none}.diff td{padding:0 .25rem}}
 .odd{border:1px solid currentColor;border-radius:8px;padding:.75rem 1rem;margin:.5rem 0}.odd .row{margin:.6rem 0 0;flex-wrap:wrap}.job .odd{grid-column:1/-1}
 #notice.good{border-color:var(--good);color:var(--good)}#notice.plain{border-color:var(--line);color:var(--text)}
+.under{margin:0 0 1rem 1.7rem}.qr{width:min(15rem,100%);height:auto;display:block;border-radius:6px;margin:.75rem 0}.idea{align-items:start}.idea strong{overflow-wrap:anywhere}.finder{margin-bottom:1.25rem}.finder .files{max-height:28rem;overflow:auto}

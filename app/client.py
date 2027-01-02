@@ -18,7 +18,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import copies, databases, monitor, places, proof, thin, tunnel, unusual
+from . import alerts, copies, databases, forecast, monitor, places, proof, speed, suggest, thin, tunnel, unusual
 from .browser import Browser, guarded
 from .compact import END, PREFIX, Compact
 from .core import DB, restart
@@ -50,6 +50,11 @@ class Pin(BaseModel):
     snapshot: str = Field(max_length=64)
     note: str = Field(default="", max_length=100)
     keep: bool = True
+
+
+class Look(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=1000)
+    excludes: list[str] = Field(default=[], max_length=1000)
 
 
 class DockerAccess(BaseModel):
@@ -94,7 +99,8 @@ def build(data, require, port, web_cert_path):
                       "fingerprint": hashlib.sha256(ssl.PEM_cert_to_DER_cert(s["web_cert"])).hexdigest()}
 
     tailnet = Tailnet(data, "client")
-    route = Route(target, tailnet)
+    route = Route(target, tailnet, lambda: speed.Limit(**(db.get("speed") or {})).rate())
+    route.limited = lambda: bool((db.get("speed") or {}).get("enabled"))
 
     def restic():
         s = db.get("server")
@@ -454,7 +460,8 @@ def build(data, require, port, web_cert_path):
     @ui.get("/client")
     def overview():
         s, now = db.get("server"), status()
-        return {"can_pin": bool((contact["reply"] or {}).get("pins")), "status": {j["id"]: j for j in now["jobs"]}, "unusual": [r["src"] for r in watch.waiting("")], "has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "can_compact": bool((contact["reply"] or {}).get("compact")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
+        quota = now["storage"] if (now["storage"] or {}).get("quota") else None
+        return {"full_in": forecast.words(forecast.days_left(ask_usage(), quota["total"])) if quota else None, "can_pin": bool((contact["reply"] or {}).get("pins")), "status": {j["id"]: j for j in now["jobs"]}, "unusual": [r["src"] for r in watch.waiting("")], "has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "can_compact": bool((contact["reply"] or {}).get("compact")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
@@ -531,6 +538,49 @@ def build(data, require, port, web_cert_path):
             return "A backup is running. Try again when it is done"
         return "A restore is running. Try again when it is done" if any(r["status"] == "running" for r in browser.restores) else None
     restart.blockers.append(in_use)
+
+    remembered = {"at": 0, "usage": []}
+
+    def ask_usage():
+        """Asked for once an hour, because the page asks for the overview often."""
+        if time.time() - remembered["at"] > 3600:
+            remembered.update(at=time.time(), usage=ask_server("/api/agent/usage"))
+        return remembered["usage"]
+
+    @ui.get("/client/speed")
+    def show_speed():
+        return speed.Limit(**(db.get("speed") or {}))
+
+    @ui.put("/client/speed")
+    def set_speed(body: speed.Limit):
+        if not body.always and body.start == body.end:
+            raise HTTPException(422, "The two times must be different")
+        db.set("speed", body.model_dump())
+        return {"ok": True}
+
+    looking = {"status": "none"}
+
+    @ui.get("/client/suggest")
+    def suggestions():
+        return looking
+
+    @ui.post("/client/suggest")
+    def suggest_excludes(body: Look):
+        """Looks for caches and such in these folders, in the background."""
+        if looking["status"] == "running":
+            raise HTTPException(409, "Still looking through the folders of the last time. Try again in a minute")
+        paths = [inside(p) for p in body.paths]
+        looking.clear()
+        looking.update(status="running", files=0)
+
+        def work():
+            try:
+                found, whole = suggest.look(browser.root, paths, body.excludes, places.seen_under(browser.root, data), stopping.is_set, lambda n: looking.update(files=n))
+                looking.update(status="ok", found=found, whole=whole)
+            except Exception as e:
+                looking.update(status="failed", message=str(e) or type(e).__name__)
+        threading.Thread(target=work, daemon=True).start()
+        return {"ok": True}
 
     @ui.get("/client/usage")
     def usage_history():
@@ -765,8 +815,23 @@ def build(data, require, port, web_cert_path):
     threading.Thread(target=scheduler, daemon=True).start()
     threading.Thread(target=heartbeat, daemon=True).start()
 
+    def summary():
+        """Lines for the weekly message"""
+        s, week = status(), db.q("SELECT status, count(*) AS n FROM runs WHERE started>? GROUP BY status", time.time() - 7 * 86400)
+        runs, out = {r["status"]: r["n"] for r in week}, []
+        out.append("Everything is fine." if not s["problems"] else "Needs a look:\n" + "\n".join("- " + p for p in s["problems"]))
+        out.append(f"\nBackups this week: {runs.get('ok', 0)} ok, {runs.get('warning', 0)} with skipped files, {runs.get('failed', 0)} failed.")
+        out += [monitor.job_line(j) for j in s["jobs"]]
+        if s["storage"]:
+            out.append(f"\nBackup storage: {s['storage']['used_percent']}% used, {monitor.gib(s['storage']['free'])} free.")
+        return out
+
+    messages = alerts.Alerts(db, lambda: "this machine's backups", lambda: status()["problems"], summary)
+    messages.start()
+
     def stop():
         stopping.set()
+        messages.closing.set()
         wake.set()
         tailnet.close()
 
@@ -774,4 +839,4 @@ def build(data, require, port, web_cert_path):
         route.forget()
         wake.set()
 
-    return [ui, tailnet.router(require, moved), *monitor.routers(db, require, "client", port, web_cert_path, status)], stop
+    return [ui, messages.router(require), tailnet.router(require, moved), *monitor.routers(db, require, "client", port, web_cert_path, status)], stop

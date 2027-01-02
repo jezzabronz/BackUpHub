@@ -10,5 +10,7 @@ one() {
 }
 if [ -n "$2" ]; then one "$2"; exit; fi
 one ui_trust.py & small=$!
+one ui_handy.py & handy=$!
 one ui_check.py
 wait $small
+wait $handy

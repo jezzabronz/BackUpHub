@@ -179,12 +179,15 @@ const goTab = id => history.replaceState(null, "", "#" + id);
 function signIn(state) {
   const code = field("Setup code (shown in the container log)", { autocomplete: "off" });
   const pw = field(state.setup_needed ? "Choose a password (12 characters or more)" : "Password", { type: "password", autocomplete: state.setup_needed ? "new-password" : "current-password" });
+  const second = field("Code from your authenticator app, or a spare code", { autocomplete: "one-time-code", inputMode: "text" }), ask = el("div", { hidden: true }, ...second.node);
   const go = button(state.setup_needed ? "Finish setup" : "Sign in", async () => {
-    await api("POST", state.setup_needed ? "/setup" : "/login", { code: code.input.value, password: pw.input.value });
+    try { await api("POST", state.setup_needed ? "/setup" : "/login", { code: state.setup_needed ? code.input.value : second.input.value, password: pw.input.value }); }
+    catch (e) { if (e.status !== 428) throw e; ask.hidden = false; second.input.focus(); return say(e.message, "plain"); }
     await start();
   }, "primary");
+  second.input.onkeydown = e => { if (e.key === "Enter") go.click(); };
   pw.input.onkeydown = e => { if (e.key === "Enter") go.click(); };
-  main.replaceChildren(card(state.setup_needed ? state.role === "new" ? "Welcome to BackUpHub" : "Set up this " + state.role : "Sign in", state.setup_needed ? code.node : null, pw.node, el("div", { className: "row" }, go)));
+  main.replaceChildren(card(state.setup_needed ? state.role === "new" ? "Welcome to BackUpHub" : "Set up this " + state.role : "Sign in", state.setup_needed ? code.node : null, pw.node, ask, el("div", { className: "row" }, go)));
 }
 
 const step = (title, ...kids) => el("li", {}, el("strong", { textContent: title }), ...kids);
@@ -328,7 +331,7 @@ async function serverPage() {
     const given = d.clients.filter(c => !c.revoked).reduce((n, c) => n + (c.quota || 0), 0), jobs = d.clients.filter(c => !c.revoked).flatMap(jobsOf), bad = jobs.filter(j => ["failed", "warning"].includes(worst(j))).length, here = d.clients.filter(c => !c.revoked);
     sharing.textContent = given ? "Quotas add up to " + size(given) + (given > d.disk_total ? ", which is more than this disk holds." : ".") : "";
     tiles.replaceChildren(tile("Clients", String(here.length), here.length ? "Connected to this server" : "Add one under Clients"), tile("Backup jobs", !jobs.length ? "None yet" : bad ? bad + " of " + jobs.length + " need a look" : "All " + jobs.length + " OK", "", bad ? "warning" : ""),
-      tile("Backups use", size(d.clients.reduce((n, c) => n + (c.used || 0), 0)), "On this server"), tile("Free space", d.disk_total ? size(d.disk_free) : "Unknown", d.disk_total ? "Of " + size(d.disk_total) : ""));
+      tile("Backups use", size(d.clients.reduce((n, c) => n + (c.used || 0), 0)), "On this server"), tile("Free space", d.disk_total ? size(d.disk_free) : "Unknown", d.disk_total ? "Of " + size(d.disk_total) + (d.full_in ? ". Full in " + d.full_in + " at this pace" : "") : ""));
     shares.replaceChildren(shareChart(d.clients.map(c => ({ id: c.id, name: c.name, bytes: c.used || 0 }))));
     health.replaceChildren(...(d.clients.length ? d.clients.map(c => el("div", { className: "item" }, el("div", {}, c.name, soft(c.revoked ? "No longer connected" : "Last heard from: " + brief(c.last_seen))),
       (b => el("span", { className: b ? "warning" : c.revoked || !jobsOf(c).length ? "soft" : "ok", textContent: c.revoked ? "Cut off" : !jobsOf(c).length ? "No jobs yet" : b ? b + " of " + jobsOf(c).length + " need a look" : "All OK" }))(c.revoked ? 0 : jobsOf(c).filter(j => ["failed", "warning"].includes(worst(j))).length))) : [soft("No clients yet. Create a pairing code to add one.")]));
@@ -350,7 +353,7 @@ async function serverPage() {
       s.disk_total > 0 && meter(s.disk_total - s.disk_free, s.disk_total), sharing,
       addr.node, el("div", { className: "row" }, button("Save address", async () => { await api("PUT", "/server/address", { address: addr.input.value.trim() }); await serverPage(); }))), checks, graphs],
     ["recovery", "Recovery", ...guideCards(s)],
-    ["settings", "Settings", spread(await tailnetCard("server", serverPage), await monitorCard(true), roleCard(state))]], id => disk.shown(id === "explorer"));
+    ["settings", "Settings", spread(await tailnetCard("server", serverPage), await monitorCard(true), await alertsCard(), await twoStepCard(), roleCard(state))]], id => disk.shown(id === "explorer"));
   main.replaceChildren(tabs.bar,
     s.storage.problem ? card("The backup disk needs attention", el("div", { className: "failed", textContent: s.storage.problem }), state.guided && el("div", { className: "row" }, button("Choose a disk", async () => { const parts = await storageStep(); main.replaceChildren(card("Where should backups be kept?", ...parts.slice(0, -1), el("div", { className: "row" }, parts.at(-1), button("Back", serverPage)))); }))) : "",
     s.address ? el("div", { className: "ready " + (s.store_running ? "ok" : "failed"), textContent: s.store_running ? "Ready for backups" : "Storage service is not running" }) : el("div", { className: "ready warning", textContent: "Clients cannot connect until this server has an address. Set it under Storage." }), ...tabs.panels);
@@ -371,6 +374,59 @@ async function monitorCard(disk) {
         const r = await api("POST", "/monitor/code"); s.connected = true;
         out.replaceChildren(soft("Paste this into the BackUpHub integration in Home Assistant."), code(r.code));
       })), out);
+}
+
+// A second step when signing in.
+async function twoStepCard() {
+  const s = await api("GET", "/two-step"), box = card("Two-step sign-in"), fill = (...kids) => box.replaceChildren(el("h2", { textContent: "Two-step sign-in" }), ...kids.filter(Boolean));
+  const pw = () => field("Your password", { type: "password", autocomplete: "current-password" }), six = () => field("Code from the app", { autocomplete: "one-time-code" });
+  const redo = async () => box.replaceWith(await twoStepCard());
+  if (s.on) {
+    const p = pw(), c = six();
+    fill(el("div", { className: "ok", textContent: "On. " + s.spare + (s.spare === 1 ? " spare code" : " spare codes") + " left." }), el("details", {}, el("summary", { textContent: "Turn it off" }), ...p.node, ...c.node,
+      el("div", { className: "row" }, button("Turn off", async () => { await api("POST", "/two-step/off", { password: p.input.value, code: c.input.value }); await redo(); }))));
+    return box;
+  }
+  const p = pw();
+  fill(soft("Signing in then also needs a code from an app on your phone, such as Google Authenticator or Aegis. A stolen password is not enough any more." + (state.other_port ? " This page and the other one on this machine are set up separately." : "")), ...p.node, el("div", { className: "row" }, button("Set up", async () => {
+    const r = await api("POST", "/two-step/start", { password: p.input.value }), c = six(), n = r.picture.length + 8;
+    const qr = svg("svg", { viewBox: `0 0 ${n} ${n}`, role: "img", "aria-label": "QR code for the authenticator app", class: "qr" });
+    qr.append(svg("rect", { width: n, height: n, fill: "#fff" }), svg("path", { fill: "#000", d: r.picture.map((row, y) => [...row].map((x, i) => x === "1" ? `M${i + 4} ${y + 4}h1v1h-1z` : "").join("")).join("") }));
+    fill(para("Scan this with the app, then enter the code that it shows."), qr, el("details", {}, el("summary", { textContent: "I cannot scan it" }), para("Enter this key in the app:"), code(r.secret)), ...c.node, el("div", { className: "row" }, button("Turn on", async () => {
+      const d = await api("POST", "/two-step/finish", { code: c.input.value });
+      fill(el("div", { className: "ok", textContent: "Two-step sign-in is on." }), para("Save these spare codes, away from your phone. Each signs you in once if you lose it."), code(d.spare.join("\n")), el("div", { className: "row" }, button("I have saved them", redo, "primary")));
+    }, "primary")));
+  })));
+  return box;
+}
+
+async function alertsCard() {
+  const s = await api("GET", "/alerts"), check = (text, checked) => { const input = el("input", { type: "checkbox", checked }); return { input, node: el("label", { className: "check" }, input, text) }; };
+  const n = check("ntfy", s.ntfy.enabled), url = field("Address of the topic", { value: s.ntfy.url, placeholder: "https://ntfy.sh/a-long-secret-name" }), token = field("Access token" + (s.ntfy.has_token ? " (saved, leave empty to keep it)" : ", if the topic needs one"), { type: "password", autocomplete: "off" });
+  const m = check("Email", s.email.enabled), host = field("Mail server", { value: s.email.host, placeholder: "smtp.example.com" }), port = field("Port", { type: "number", min: 1, max: 65535, value: s.email.port }), sec = field("Encryption", {}, "select"),
+    user = field("User name", { value: s.email.user, autocomplete: "off" }), pass = field("Password" + (s.email.has_password ? " (saved, leave empty to keep it)" : ""), { type: "password", autocomplete: "new-password" }), from = field("From", { value: s.email.sender, placeholder: "backups@example.com" }), to = field("To", { value: s.email.to, placeholder: "me@example.com" });
+  sec.input.append(...[["starttls", "STARTTLS (usually port 587)"], ["tls", "TLS (usually port 465)"], ["none", "None"]].map(([value, textContent]) => el("option", { value, textContent }))); sec.input.value = s.email.security;
+  const about = check("When something is wrong, and when it is fixed", s.problems), week = check("A summary every week", s.weekly), day = field("Day", {}, "select"), hour = field("Hour", {}, "select");
+  day.input.append(...["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"].map((textContent, value) => el("option", { value, textContent }))); day.input.value = s.day;
+  hour.input.append(...Array.from({ length: 24 }, (_, value) => el("option", { value, textContent: String(value).padStart(2, "0") + ":00" }))); hour.input.value = s.hour;
+  const inNtfy = el("div", { className: "under" }, soft("Free phone alerts through an app. Anyone who knows the topic's name can read it, so make it long and random."), ...url.node, ...token.node), inMail = el("div", { className: "under" }, ...[host, port, sec, user, pass, from, to].flatMap(x => x.node)), inWeek = el("div", { className: "under" }, ...day.node, ...hour.node);
+  const show = () => { inNtfy.hidden = !n.input.checked; inMail.hidden = !m.input.checked; inWeek.hidden = !week.input.checked; };
+  for (const x of [n, m, week]) x.input.onchange = show;
+  show();
+  const save = () => api("PUT", "/alerts", { ntfy: { enabled: n.input.checked, url: url.input.value.trim(), token: token.input.value || null }, email: { enabled: m.input.checked, host: host.input.value.trim(), port: +port.input.value, security: sec.input.value, user: user.input.value.trim(), password: pass.input.value || null, sender: from.input.value.trim(), to: to.input.value.trim() },
+    problems: about.input.checked, weekly: week.input.checked, day: +day.input.value, hour: +hour.input.value });
+  return card("Email and ntfy alerts", soft("For alerts without Home Assistant. Messages name your machines and jobs, and can name files that could not be backed up."), n.node, inNtfy, m.node, inMail, el("h3", { textContent: "What to send" }), about.node, week.node, inWeek,
+    Object.entries(s.errors).map(([w, e]) => el("div", { className: "failed", textContent: "The last message by " + w + " did not go out. " + e })),
+    el("div", { className: "row" }, button("Save", async () => { await save(); say("Saved.", "good"); }, "primary"), button("Save and send a test", async () => { await save(); await api("POST", "/alerts/test"); say("Sent. Check that it has arrived.", "good"); })));
+}
+
+async function speedCard() {
+  const s = await api("GET", "/client/speed"), on = el("input", { type: "checkbox", checked: s.enabled }), mbit = field("At most, in megabits a second", { type: "number", min: 1, step: "any", value: s.mbit }), when = field("When", {}, "select"), a = field("From", { type: "time", value: s.start }), b = field("To", { type: "time", value: s.end });
+  when.input.append(el("option", { value: "always", textContent: "Always" }), el("option", { value: "between", textContent: "Only between these times" })); when.input.value = s.always ? "always" : "between";
+  const times = el("div", { className: "under" }, ...a.node, ...b.node), more = el("div", { className: "under" }, ...mbit.node, ...when.node, times), show = () => { more.hidden = !on.checked; times.hidden = when.input.value === "always"; };
+  on.onchange = when.input.onchange = show; show();
+  return card("Speed limit", soft("Keeps backups from using up your internet connection. It counts for everything that this machine sends to the server, and starts with the next backup."), el("label", { className: "check" }, on, "Limit how fast backups are sent"), more,
+    el("div", { className: "row" }, button("Save", async () => { await api("PUT", "/client/speed", { enabled: on.checked, mbit: +mbit.input.value, always: when.input.value === "always", start: a.input.value, end: b.input.value }); say("Saved.", "good"); }, "primary")));
 }
 
 const POLICY = `"tagOwners": {
@@ -907,8 +963,37 @@ function fileSystem(top, rootNote) {
     first = null;
     try { await files.open(0, lastPath); } catch (e) { if (lastPath === "/") throw e; await files.open(); }
   }
+  // Looks in every backup that can be opened, one after the other, because each can take a while.
+  const wanted = field("Find a file in every backup", { type: "search", placeholder: "holiday 2019 jpg" }), hits = el("div");
+  let round = 0;
+  const go = button("Search", async () => {
+    const q = wanted.input.value.trim(), mine = ++round;
+    if (!q) return hits.replaceChildren();
+    tools ??= restorer(await api("GET", "/targets"));
+    const todo = [], skipped = [], state = soft("Looking"), list = el("div", { className: "files" });
+    for (const top0 of await top()) {
+      if (top0.src) { todo.push([top0.name, top0]); continue; }
+      try { for (const k of await top0.kids()) k.src ? todo.push([(disk.many ? top0.name + ": " : "") + k.name, k]) : k.unlock && skipped.push(k.owner); } catch (e) { if (e.status !== 423) throw e; skipped.push(top0.name); }
+    }
+    // Every encrypted job is in the same place, so it only has to be searched once.
+    const once = [...new Map(todo.map(([name, k]) => [k.src, [todo.filter(x => x[1].src === k.src).length > 1 ? "Encrypted backups" : name, k]])).values()];
+    hits.replaceChildren(state, list);
+    let n = 0, failed = [];
+    for (const [i, [name, k]] of once.entries()) {
+      state.textContent = "Looking in " + name + " (" + (i + 1) + " of " + once.length + "). The first search can take a few minutes.";
+      let d;
+      try { d = await api("GET", k.src + "/search?q=" + encodeURIComponent(q)); } catch (e) { failed.push(name + ": " + e.message); continue; }
+      if (mine !== round || !hits.isConnected) return;
+      n += d.files.length + d.more;
+      if (d.files.length) list.append(el("h3", { textContent: name }), ...d.files.map(f => el("div", { className: "item" }, el("div", {}, button(f.name, async () => { await tools.versions(k.src, f.path); tools.ask.scrollIntoView({ block: "nearest" }); }, "link"), soft(f.path), f.deleted && el("span", { className: "tag deleted", textContent: "Deleted" }), f.deleted && soft("Found missing on " + when(f.deleted))))), d.more ? soft(d.more.toLocaleString() + " more are not shown. Add another word to narrow it down.") : "");
+    }
+    state.textContent = (n ? n.toLocaleString() + (n === 1 ? " file" : " files") + " found." : "No file has all of these words in its name or folder.") + (skipped.length ? " Encrypted backups were not searched, because the server cannot open them. Search on the page of that machine." : "") + (failed.length ? " Could not look in " + failed.join("; ") : "");
+  });
+  wanted.input.onkeydown = e => { if (e.key === "Enter") go.click(); };
+  const finder = el("div", { className: "finder" }, ...wanted.node, el("div", { className: "row" }, go), hits);
+  const disk = { many: rootNote.startsWith("Open a machine") };
   let busy = Promise.resolve();
-  return { node: card("Explorer", box), shown(on) {
+  return { node: card("Explorer", finder, box), shown(on) {
     busy = busy.then(async () => {
       if (on) return enter();
       if (!unlocked) return;
@@ -1005,8 +1090,23 @@ function jobForm(j, clock, encryptedOnly, canCompact) {
   const about = soft(""), explain = () => { convert.hidden = !(j.id && j.kind === "encrypted" && kind.input.value === "readable"); about.textContent = kind.input.value === "compact" ? "Takes the least space: files are compressed, and identical data is stored once. Anyone who can use the server can open them, and you can browse them there without a key. On the disk itself they are not normal files." + (j.id && j.kind === "readable" ? " Older backups stay in normal folders. You can move them on the server's page, under Clients, then Clean up." : "") : kind.input.value === "encrypted" ? "Nobody can read these files on the server's disk without your recovery key. Best for a server you do not fully control."
     : "Kept as normal dated folders, which can be opened without BackUpHub. A file that changes is stored whole again, and files are only compressed if the server's disk does that." + (!canCompact && !encryptedOnly ? " Update BackUpHub on the server to save space with Compact." : ""); };
   kind.input.onchange = explain; explain();
+  // Caches and such, found by looking through the chosen folders.
+  const ideas = el("div"), suggest = button("Suggest things to leave out", async () => {
+    if (!chosen.size) throw new Error("Add at least one file or folder first");
+    await api("POST", "/client/suggest", { paths: [...chosen], excludes: ex.input.value.split("\n").map(x => x.trim()).filter(Boolean) });
+    let d;
+    while ((d = await api("GET", "/client/suggest")).status === "running") {
+      ideas.replaceChildren(soft("Looking through the folders. " + d.files.toLocaleString() + " files so far.")); await new Promise(done => setTimeout(done, 700));
+      if (!ideas.isConnected) return;
+    }
+    if (d.status !== "ok") { ideas.replaceChildren(); throw new Error(d.message); }
+    const picks = d.found.map(f => ({ ...f, input: el("input", { type: "checkbox", checked: true }) }));
+    ideas.replaceChildren(...(picks.length ? [...picks.map(f => el("label", { className: "check idea" }, f.input, el("span", {}, el("strong", { textContent: f.pattern }), " " + size(f.bytes) + " in " + f.files.toLocaleString() + (f.files === 1 ? " file" : " files"), soft(f.about + (f.pattern.startsWith("/") ? "" : ". Such as " + f.example))))),
+      el("div", { className: "row" }, button("Leave these out", () => { ex.input.value = [...ex.input.value.split("\n").filter(x => x.trim()), ...picks.filter(f => f.input.checked).map(f => f.pattern)].join("\n"); ideas.replaceChildren(soft("Added. Save the job to use them.")); }))] : [soft("Nothing big was found that is not worth backing up.")]),
+      d.whole ? "" : soft("There was no time to look at everything."));
+  });
   const safe = el("input", { type: "checkbox", checked: j.id ? !!j.databases : true });
-  return { node: [...name.node, ...kind.node, about, convert, el("label", { textContent: "Files and folders" }), ...hostPicker(chosen), ...ex.node,
+  return { node: [...name.node, ...kind.node, about, convert, el("label", { textContent: "Files and folders" }), ...hostPicker(chosen), ...ex.node, el("div", { className: "row" }, suggest), ideas,
     el("label", { className: "check" }, safe, "Make safe copies of databases first"), soft("Copying a database while a program uses it can give a copy that does not open. This makes a proper copy of each SQLite database in these folders, and of databases in Docker if you allow that under Settings. The copies need room on this machine."), ...sched.node, soft("If this machine is off at the set time, the backup starts when it is back on.")],
     value() {
       if (!chosen.size) throw new Error("Add at least one file or folder");
@@ -1107,7 +1207,7 @@ async function clientPage() {
     const done = d.jobs.map(j => last[j.id]).filter(Boolean), bad = done.filter(r => ["failed", "warning"].includes(r.status)).length, newest = Math.max(0, ...d.recent.filter(r => ["ok", "warning"].includes(r.status)).map(r => r.finished)), next = d.jobs.filter(j => j.next).sort((a, b) => a.next - b.next)[0];
     tiles.replaceChildren(tile("Backup jobs", !d.jobs.length ? "None yet" : !done.length ? "Not run yet" : bad ? bad + " of " + d.jobs.length + " need a look" : "All OK", d.jobs.length + (d.jobs.length === 1 ? " job" : " jobs"), done.some(r => r.status === "failed") ? "failed" : bad ? "warning" : ""),
       tile("Last good backup", newest ? duration(Date.now() / 1000 - newest) + " ago" : "None yet", newest ? brief(newest) : ""), tile("Next backup", next ? brief(next.next) : "Not planned", next ? next.name : ""),
-      tile("Space used", d.used === null ? "Unknown" : size(d.used), q ? "Of a quota of " + size(d.storage.total) : "On the server"));
+      tile("Space used", d.used === null ? "Unknown" : size(d.used), q ? "Of a quota of " + size(d.storage.total) + (d.full_in ? ". Full in " + d.full_in + " at this pace" : "") : "On the server"));
     month.replaceChildren(d.jobs.length ? calendar(d.jobs, d.recent) : soft("No backup jobs yet."));
     times.replaceChildren(bars(d.jobs.filter(j => took[j.id] !== undefined).map(j => ({ name: j.name, value: took[j.id] })), duration, "Nothing has run in the last two weeks."));
     jobs.replaceChildren(...(d.jobs.length ? d.jobs.map(j => {
@@ -1138,7 +1238,7 @@ async function clientPage() {
     ...(disk ? [["explorer", "Explorer", disk.node]] : []),
     ["jobs", "Jobs", card("Backup jobs", el("div", { className: "row top" }, button("Add a job", addPage, "primary"), s.server && button("Browse all backups", allBackups)), jobs), spread(s.server && s.jobs.some(j => j.kind === "encrypted") && oldCard(s), copyCard)],
     ["history", "History", card("History", el("div", { className: "wide" }, runs))],
-    ["settings", "Settings", spread(s.server && pairing, await databaseCard(), await tailnetCard("client", clientPage), await monitorCard(), roleCard(state))]], id => disk && disk.shown(id === "explorer"));
+    ["settings", "Settings", spread(s.server && pairing, await databaseCard(), await speedCard(), await tailnetCard("client", clientPage), await monitorCard(), await alertsCard(), await twoStepCard(), roleCard(state))]], id => disk && disk.shown(id === "explorer"));
   main.replaceChildren(tabs.bar, trouble, live.node, s.server ? "" : pairing, ...tabs.panels);
   tabs.start();
   if (s.server) measure().catch(() => {});

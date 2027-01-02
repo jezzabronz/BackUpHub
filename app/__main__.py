@@ -120,6 +120,8 @@ def serve(role, data, port):
             other = DB(os.path.join(where, "auth.db"))
             if not other.get("password"):
                 other.set("password", accounts.get("password"))
+                if accounts.get("twostep"):
+                    other.set("twostep", accounts.get("twostep"))
                 for s in accounts.q("SELECT id, expires FROM sessions"):
                     other.q("INSERT OR IGNORE INTO sessions VALUES(?,?)", s["id"], s["expires"])
         with open(os.path.join(data, "role.new"), "w") as f:

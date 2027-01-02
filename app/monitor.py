@@ -53,6 +53,14 @@ def job_problems(jobs, machine=""):
     return out
 
 
+def job_line(j):
+    """One job in the weekly summary"""
+    last = time.strftime("%a %d %b %H:%M", time.localtime(j["last_success"])) if j["last_success"] else "never"
+    proof = j.get("proof")
+    return f"- {j['name']}: {'FAILED' if j['failing'] else 'overdue' if j['overdue'] else 'ok'}, last good backup {last}" + (
+        "" if not proof else ", restore tested" if proof["ok"] else ", test restore FAILED")
+
+
 def damaged(n, where="the backup disk"):
     return [f"{n} damaged file{'' if n == 1 else 's'} found on {where}. The disk may be failing"] if n else []
 
