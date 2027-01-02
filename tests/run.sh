@@ -5,7 +5,7 @@ export ROOT=$PWD LOGS=$(mktemp -d); trap 'rm -rf "$LOGS"' EXIT
 one() {
   local t0=$SECONDS
   timeout -k 5 150 docker run --rm --init --cpus 2 --memory 1g -e PYTHONDONTWRITEBYTECODE=1 \
-    -v "$ROOT/app:/srv/app:ro" -v "$ROOT/tests:/srv/tests:ro" \
+    -v "$ROOT/app:/srv/app:ro" -v "$ROOT/tests:/srv/tests:ro" -v "$ROOT/native:/srv/native:ro" \
     --entrypoint python backuphub:dev -W ignore -m unittest "$1" >"$LOGS/$1" 2>&1
   code=$?
   if [ $code = 0 ]; then echo "ok    $((SECONDS-t0))s  $1"; else echo "FAIL  $1 (exit $code)"; cat "$LOGS/$1"; exit 1; fi

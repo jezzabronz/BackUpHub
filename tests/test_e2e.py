@@ -138,7 +138,7 @@ class E2E(unittest.TestCase):
     def test_readable_survives_a_lost_client(self):
         self.pair()
         jid = self.ok(self.c.post("/client/jobs", json={"name": "a/../b", "kind": "readable", "paths": ["/docs"]}))["id"]
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         with open(f"{self.t}/host/docs/big.bin", "wb") as f:
             for _ in range(40):
                 f.write(os.urandom(25_000_000))
@@ -182,7 +182,7 @@ class E2E(unittest.TestCase):
         self.pair()
         job = {"name": "one", "kind": "readable", "paths": ["/docs"], "schedule": {"freq": "daily", "time": "02:00"}}
         jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "kind": "encrypted"}))
         self.assertEqual(self.c.put("/client/jobs/99", json=job).status_code, 404)
         self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "name": "two", "excludes": ["*.txt"]}))
@@ -211,7 +211,7 @@ class E2E(unittest.TestCase):
                     f.write(text)
             else:
                 os.remove(f"{self.t}/host/docs/v.txt")
-            self.assertEqual(self.run_job(jid)["status"], "ok")
+            self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
             time.sleep(1.1)  # readable backups are named to the second
         base = f"/client/sources/{jid}"
         top = self.ok(self.c.get(f"{base}/changes"))
@@ -262,7 +262,7 @@ class E2E(unittest.TestCase):
         self.assertEqual([v["size"] for v in found], [6, 3])
         # It happens once only.
         time.sleep(1.1)
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         self.assertEqual(len(dated()), 4)
         # Deleting the encrypted copies needs the server's page and the key, and leaves other jobs alone.
         src = f"/server/sources/{client['id']}"
@@ -289,7 +289,7 @@ class E2E(unittest.TestCase):
         with sqlite3.connect(f"{self.cd}/client.db", timeout=10) as db:
             db.execute("UPDATE settings SET v=? WHERE k='key'", (real,))
         time.sleep(1.1)
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         self.assertEqual(len(self.ok(self.c.get(f"/client/sources/{jid}/snapshots"))), 3)
 
     def viewing(self, kind):
@@ -376,7 +376,7 @@ class E2E(unittest.TestCase):
         self.pair()
         job = {"name": "a", "kind": "compact", "paths": ["/docs"]}
         jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         cid = self.ok(self.s.get("/server"))["clients"][0]["id"]
         self.ok(self.s.put(f"/server/clients/{cid}/quota", json={"encrypted_only": True}))
         r = self.run_job(jid)
@@ -393,9 +393,9 @@ class E2E(unittest.TestCase):
             f.write(os.urandom(2_000_000))
         job = {"name": "Home", "kind": "readable", "paths": ["/docs"]}
         jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         time.sleep(1.1)
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         job["excludes"] = ["junk"]
         self.ok(self.c.put(f"/client/jobs/{jid}", json=job))
         client = self.client_on_server(lambda c: '"junk"' in (c["last_status"] or "") and len(c["readable"]) == 1)
@@ -428,7 +428,7 @@ class E2E(unittest.TestCase):
         self.assertEqual(self.task(src, "delete-folders")["status"], "ok")
         client = self.client_on_server(lambda c: len(c["readable"]) == 1)
         self.assertEqual(client["readable"][0]["id"], "compact-" + src.partition(".")[2])
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         # The same clean-up works there.
         csrc = f"{client['id']}.{client['readable'][0]['id']}"
         self.until(lambda: self.s.post(f"/server/sources/{csrc}/leave-out", json={"patterns": ["été*"]}).status_code, lambda n: n == 200)
@@ -493,17 +493,17 @@ class E2E(unittest.TestCase):
                 f.write(str(i))
         job = {"name": "Home", "kind": kind, "paths": ["/docs"]}
         jid = self.ok(self.c.post("/client/jobs", json=job))["id"]
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         # Leaving a folder out on purpose makes its files disappear too, but that is no surprise.
         self.ok(self.c.put(f"/client/jobs/{jid}", json={**job, "excludes": ["left"]}))
         time.sleep(1.1)
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         time.sleep(2)
         self.assertEqual(self.monitor(self.c)()["problems"], [])
         for i in range(0, 1200, 2):
             os.rename(f"{self.t}/host/docs/many/{i}", f"{self.t}/host/docs/many/{i}.locked")
         time.sleep(1.1)
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         found = self.until(self.monitor(self.c), lambda d: d["problems"])["problems"]
         self.assertIn("600 files changed or disappeared in Home", found[0])
         if kind == "encrypted":
@@ -537,7 +537,7 @@ class E2E(unittest.TestCase):
     def test_a_client_that_died_does_not_look_busy(self):
         self.pair()
         jid = self.ok(self.c.post("/client/jobs", json={"name": "a", "kind": "compact", "paths": ["/docs"]}))["id"]
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         client = self.client_on_server(lambda c: c["readable"])
         self.procs["client"].kill()
         self.procs["client"].wait()
@@ -732,7 +732,7 @@ class E2E(unittest.TestCase):
     def test_old_backups(self):
         self.pair()
         jid = self.ok(self.c.post("/client/jobs", json={"name": "r", "kind": "readable", "paths": ["/docs"]}))["id"]
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         client = self.ok(self.s.get("/server"))["clients"][0]
         top = f"{self.t}/storage/readable/home-{client['id']}/r-{client['readable'][0]['id']}"
         keep = f"/server/clients/{client['id']}/keep"
@@ -745,7 +745,7 @@ class E2E(unittest.TestCase):
             subprocess.run(["cp", "-al", f"{top}/{first}", top + "/" + time.strftime("%Y-%m-%d_%H%M%S", time.localtime(time.time() - d * 86400))], check=True)
         dated = lambda: [n for n in os.listdir(top) if n[0] == "2"]
         time.sleep(1.1)
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         time.sleep(2)
         self.assertEqual(len(dated()), 302)  # off means off
         would = self.ok(self.s.post(f"{keep}/preview", json=now))[0]
@@ -756,7 +756,7 @@ class E2E(unittest.TestCase):
         self.assertFalse(set(would["backups"]) & set(dated()))
         self.assertIn(self.ok(self.c.get("/client"))["runs"][0]["snapshot"], dated())
         time.sleep(1.1)
-        self.assertEqual(self.run_job(jid)["status"], "ok")
+        self.assertEqual((r := self.run_job(jid))["status"], "ok", r)
         # A client has no way to ask for any of this.
         self.assertEqual(self.c.put(keep, json=now).status_code, 404)
         self.assertEqual(httpx.put(f"https://127.0.0.1:9443/api{keep}", verify=False, json=now).status_code, 401)
