@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 
 from . import native, photos
 
@@ -144,12 +145,16 @@ class Restic:
 
     def open_file(self, snapshot, path):
         """Popen whose stdout is the decrypted file. The caller must check its exit code."""
-        return subprocess.Popen([*self.base, "dump", _id(snapshot), path], env=self.env,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return self._dump(_id(snapshot), path)
+
+    def _dump(self, *args):
+        errors = tempfile.TemporaryFile()  # read by browser.why if it fails. A pipe could fill up and stop it
+        p = subprocess.Popen([*self.base, "dump", *args], env=self.env, stdout=subprocess.PIPE, stderr=errors)
+        p.errors_file = errors
+        return p
 
     def open_archive(self, snapshot, path, kind, root=""):
-        return subprocess.Popen([*self.base, "dump", "--archive", kind, f"{_id(snapshot)}:{root}" if root else _id(snapshot),
-                                 path[len(root):] or "/"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return self._dump("--archive", kind, f"{_id(snapshot)}:{root}" if root else _id(snapshot), path[len(root):] or "/")
 
     def restore(self, snapshot, path, target, root=""):
         """root is a leading folder to leave out of the restored layout."""

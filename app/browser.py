@@ -1,6 +1,7 @@
 """Browse, download and restore. Used by both roles, over either kind of storage."""
 import collections
 import itertools
+import json
 import os
 import secrets
 import subprocess
@@ -31,6 +32,19 @@ def guarded(fn, *args):
         raise HTTPException(400, str(e)) from None
 
 
+def why(program):
+    """What a program that failed had to say about it"""
+    if not hasattr(program, "errors_file"):
+        return ""
+    program.errors_file.seek(0)
+    lines = program.errors_file.read(20000).decode(errors="replace").strip().splitlines()
+    try:
+        text = json.loads(lines[-1])["message"]
+    except (ValueError, KeyError, TypeError, IndexError):
+        text = lines[-1] if lines else ""
+    return ". " + text[:500] if text else ""
+
+
 def chunks(source):
     """The contents of a file, a program's output, or something that already comes in chunks."""
     if isinstance(source, subprocess.Popen):
@@ -38,11 +52,13 @@ def chunks(source):
             while chunk := source.stdout.read(1 << 20):
                 yield chunk
             if source.wait():
-                raise ResticError("Download failed part-way")
+                raise ResticError("Download failed part-way" + why(source))
         finally:
             source.kill()
             source.stdout.close()
             source.wait()
+            if hasattr(source, "errors_file"):
+                source.errors_file.close()
     elif hasattr(source, "read"):
         with source:
             while chunk := source.read(1 << 20):
@@ -64,7 +80,7 @@ class Browser:
         parts = [p for p in path.split("/") if p]
         if not path.startswith("/") or "\0" in path or ".." in parts or "." in parts:
             raise HTTPException(400, "Invalid path")
-        return "/".join([self.root, *parts])
+        return "/".join([self.root, *parts]) or "/"  # without a container, root is empty
 
     def real(self, path):
         """Turn a path as seen on the backed-up machine into one that this process can open."""
