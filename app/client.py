@@ -18,7 +18,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import alerts, cloud, copies, databases, forecast, monitor, native, places, proof, speed, suggest, thin, tunnel, unusual
+from . import alerts, cloud, copies, databases, forecast, monitor, native, places, proof, rescue, speed, suggest, thin, tunnel, unusual
 from .browser import Browser, guarded
 from .compact import END, PREFIX, Compact
 from .core import DB, restart
@@ -501,7 +501,7 @@ def build(data, require, port, web_cert_path):
     def overview():
         s, now = db.get("server"), status()
         quota = now["storage"] if (now["storage"] or {}).get("quota") else None
-        return {"full_in": forecast.words(forecast.days_left(ask_usage(), quota["total"])) if quota else None, "native": native.ON, "can_pin": bool((contact["reply"] or {}).get("pins")), "cloud": bool(db.get("cloud")), "status": {j["id"]: j for j in now["jobs"]}, "unusual": [r["src"] for r in watch.waiting("")], "has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "can_compact": bool((contact["reply"] or {}).get("compact")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
+        return {"full_in": forecast.words(forecast.days_left(ask_usage(), quota["total"])) if quota else None, "native": native.ON, "rescue": rescue.ON, "can_pin": bool((contact["reply"] or {}).get("pins")), "cloud": bool(db.get("cloud")), "status": {j["id"]: j for j in now["jobs"]}, "unusual": [r["src"] for r in watch.waiting("")], "has_server": bool(server_data), "encrypted_only": bool((contact["reply"] or {}).get("encrypted_only")), "can_compact": bool((contact["reply"] or {}).get("compact")), "thin": {**(db.get("thin") or {}), "auto": bool(db.get("thin_auto")), "running": bool(thinning)}, "server": s and {"host": s["host"], "id": s["id"], "tail": s.get("tail"), "via": route.via if route.needed() else "direct"}, "problems": now["problems"], "storage": now["storage"], "used": (contact["reply"] or {}).get("used"),
                 "clock": time.strftime("%H:%M %Z"),
                 "jobs": [with_next(job_row(r["id"])) for r in db.q("SELECT id FROM jobs ORDER BY name")],
                 "runs": [{**r, "progress": progress.get(r["id"])}
@@ -652,6 +652,18 @@ def build(data, require, port, web_cert_path):
             raise HTTPException(422, "The two times must be different")
         db.set("speed", body.model_dump())
         return {"ok": True}
+
+    @ui.get("/client/machine")
+    def whole_machine():
+        """What to choose for a backup that the whole machine can be restored from"""
+        if native.ON:
+            raise HTTPException(400, "Only Linux machines can be restored whole")
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+                others = rescue.other_disks(browser.root, f.read())
+        except OSError:
+            others = []
+        return {"paths": ["/"], "excludes": [*rescue.LEAVE_OUT, *others], "disks": others}
 
     looking = {"status": "none"}
 
@@ -917,6 +929,22 @@ def build(data, require, port, web_cert_path):
 
     browser.attach(ui, "/client/sources/{src}", engine_for, with_pins)
 
+    def restorable():
+        """Every backup that can be opened from here, sorted by job"""
+        out = []
+        for src, kind in (("remote", "Encrypted"), ("cloud", "Cloud storage")):
+            if db.get("server" if src == "remote" else "cloud"):
+                jobs = {}
+                for s in guarded(snapshots_for, src):
+                    jobs.setdefault(s["name"], []).append({"id": s["id"], "time": s["time"]})
+                out += [{"src": src, "name": name, "kind": kind, "snapshots": l} for name, l in jobs.items()]
+        if db.get("server"):
+            for b in readable_backups():
+                src = "readable." + b["id"]
+                out.append({"src": src, "name": b["name"], "kind": "Compact" if b["compact"] else "Normal folders", "snapshots": [{"id": s["id"], "time": s["time"]} for s in guarded(snapshots_for, src)]})
+        return out
+    extra = [rescue.Rescue(browser, engine_for, restorable).router(require)] if rescue.ON else []
+
     def scheduler():
         while not stopping.wait(5):
             try:
@@ -957,4 +985,4 @@ def build(data, require, port, web_cert_path):
         route.forget()
         wake.set()
 
-    return [ui, messages.router(require), tailnet.router(require, moved), *monitor.routers(db, require, "client", port, web_cert_path, status)], stop
+    return [ui, *extra, messages.router(require), tailnet.router(require, moved), *monitor.routers(db, require, "client", port, web_cert_path, status)], stop

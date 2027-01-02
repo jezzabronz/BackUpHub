@@ -1,4 +1,4 @@
-name: Windows and Mac clients
+name: Windows and Mac clients, and the rescue stick
 on:
   push:
     tags: ["v*"]
@@ -52,8 +52,16 @@ jobs:
           sudo bash native/install-mac.sh remove; [ ! -e /usr/local/backuphub ]
       - uses: actions/upload-artifact@v4
         with: {name: "${{ matrix.os }}", path: "dist/BackUpHub-*", retention-days: 7}
+  rescue:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends qemu-system-x86 ovmf && sudo chmod 666 /dev/kvm
+      - run: docker build -q -t backuphub:dev . && tests/rescue.sh
+      - uses: actions/upload-artifact@v4
+        with: {name: rescue, path: dist/backuphub-rescue.iso, retention-days: 7, compression-level: 0}
   release:
-    needs: build
+    needs: [build, rescue]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions: {contents: write}

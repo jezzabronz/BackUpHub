@@ -1,0 +1,11 @@
+[Unit]
+Description=BackUpHub
+After=network.target
+[Service]
+WorkingDirectory=/srv
+Environment=HUB_ROLE=client HUB_RESCUE=1 HUB_DATA=/run/backuphub HUB_HOST_ROOT=/host HUB_TARGETS=/run/targets PYTHONDONTWRITEBYTECODE=1 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/python -m app
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

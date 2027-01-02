@@ -1,0 +1,9 @@
+# A small but whole Debian machine, to back up, lose and bring back. Its list of disks is of a machine that no longer exists.
+FROM debian:bookworm-slim
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends linux-image-amd64 initramfs-tools systemd-sysv udev grub2-common grub-pc-bin
+RUN printf 'GRUB_DEFAULT=0\nGRUB_TIMEOUT=1\nGRUB_CMDLINE_LINUX="console=ttyS0,115200"\nGRUB_TERMINAL=console\n' > /etc/default/grub \
+ && printf 'UUID=11111111-2222-3333-4444-555555555555 / ext4 errors=remount-ro 0 1\nUUID=AAAA-BBBB /boot/efi vfat umask=0077 0 1\nUUID=66666666-2222-3333-4444-555555555555 none swap sw 0 0\nUUID=77777777-2222-3333-4444-555555555555 /data ext4 defaults 0 2\n' > /etc/fstab \
+ && mkdir -p /etc/initramfs-tools/conf.d && echo 'RESUME=UUID=66666666-2222-3333-4444-555555555555' > /etc/initramfs-tools/conf.d/resume \
+ && useradd -m kea && echo "my files" > /home/kea/file.txt && chown kea:kea /home/kea/file.txt && chmod 640 /home/kea/file.txt \
+ && printf '#!/bin/sh\necho "MACHINE IS BACK: $(cat /etc/marker) $(stat -c "%%U %%a" /home/kea/file.txt) $(findmnt -no FSTYPE /) swap $(wc -l < /proc/swaps) $([ -d /sys/firmware/efi ] && echo UEFI || echo BIOS) failed $(systemctl --failed --no-legend | grep -vc data)" > /dev/ttyS0\nsleep 2; systemctl poweroff\n' > /usr/local/bin/hello && chmod 755 /usr/local/bin/hello \
+ && printf '[Unit]\nAfter=multi-user.target\n[Service]\nExecStart=/usr/local/bin/hello\n[Install]\nWantedBy=default.target\n' > /etc/systemd/system/hello.service && systemctl enable hello.service

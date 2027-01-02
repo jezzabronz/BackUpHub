@@ -453,6 +453,44 @@ async function speedCard() {
     el("div", { className: "row" }, button("Save", async () => { await api("PUT", "/client/speed", { enabled: on.checked, mbit: +mbit.input.value, always: when.input.value === "always", start: a.input.value, end: b.input.value }); say("Saved.", "good"); }, "primary")));
 }
 
+// On the rescue stick: put a whole machine on a disk.
+async function rescueCard(ready) {
+  const box = card("Restore a whole machine"), fill = (...kids) => box.replaceChildren(el("h2", { textContent: "Restore a whole machine" }), ...kids.flat().filter(Boolean));
+  async function follow() {
+    for (;;) {
+      const { state: s } = await api("GET", "/rescue"), notes = (s.notes || []).map(n => el("div", { className: "warning", textContent: n }));
+      if (s.status === "ok") return fill(el("div", { className: "ok", textContent: "Done. The machine is on its new disk." }), notes, para("Choose Restart, and take the stick out when the screen goes dark. Then pair the machine with the server again: on the server's page, choose Replace this machine once more."), el("div", { className: "row" }, button("Restart", async () => { await api("POST", "/rescue/restart"); fill(para("Restarting. Take the stick out now.")); }, "primary")));
+      if (s.status === "failed") return fill(el("div", { className: "failed", textContent: "It did not work: " + s.message }), notes, el("div", { className: "row" }, button("Try again", choose)));
+      const bar = el("progress", { max: 100 }); if (s.percent !== null) bar.value = s.percent;
+      fill(el("strong", { textContent: s.step }), bar, soft((s.percent !== null ? s.percent + "%. " : "") + "Leave the machine on. Closing this page does no harm."), notes);
+      await new Promise(done => setTimeout(done, 1500));
+      if (!box.isConnected) return;
+    }
+  }
+  async function choose() {
+    fill(soft("Looking at the disks and the backups. This can take a minute."));
+    const [d, groups] = await Promise.all([api("GET", "/rescue"), api("GET", "/rescue/sources")]), whole = groups.filter(g => g.whole), rest = groups.filter(g => !g.whole);
+    if (!whole.length) return fill(el("div", { className: "warning", textContent: "None of these backups is of a whole machine. A whole one has the system and its programs: choose Whole machine when adding a job." }), para("The files that were backed up can still be restored with Explorer, or after installing Linux again."), button("Look again", choose));
+    if (!d.disks.length) return fill(el("div", { className: "warning", textContent: "No empty or usable disk was found in this machine." }), button("Look again", choose));
+    const from = field("Machine", {}, "select"), date = field("As it was on", {}, "select"), to = field("Onto this disk", {}, "select"), about = el("div");
+    from.input.append(...whole.map((g, value) => el("option", { value, textContent: g.name + " (" + g.kind + ")" })));
+    const dates = () => date.input.replaceChildren(...whole[from.input.value].snapshots.map((s, i) => el("option", { value: s.id, textContent: when(s.time) + (i ? "" : " (newest)") }))); from.input.onchange = dates; dates();
+    to.input.append(el("option", { value: "", textContent: "Choose a disk" }), ...d.disks.map(x => el("option", { value: x.id, textContent: x.name + ", " + size(x.size) + (x.usb ? ", USB" : "") + (x.parts.length ? ", has data on it" : ", empty") })));
+    to.input.onchange = () => { const x = d.disks.find(y => y.id === to.input.value); about.replaceChildren(...(x && x.parts.length ? [el("div", { className: "failed", textContent: "Everything on this disk will be deleted. It has: " + x.parts.join(", ") + "." })] : [])); };
+    const more = rest.map(g => ({ g, input: el("input", { type: "checkbox" }) }));
+    fill(soft("This deletes everything on the disk you choose, and puts the machine on it with its programs, settings and files."), from.node, date.node, more.length && [el("h3", { textContent: "Also restore the newest backup of" }), soft("Other jobs of this machine, in their old places on the same disk. Leave out what was on other disks.")], more.map(m => el("label", { className: "check" }, m.input, m.g.name + " (" + m.g.kind + ")")), to.node, about,
+      el("div", { className: "row" }, button("Erase the disk and restore", async () => {
+        const x = d.disks.find(y => y.id === to.input.value); if (!x) throw new Error("Choose a disk first");
+        if (prompt("This deletes everything on " + x.name + " (" + size(x.size) + ") for good. Type ERASE to go ahead.") !== "ERASE") return;
+        await api("POST", "/rescue/start", { disk: x.id, base: { src: whole[from.input.value].src, snapshot: date.input.value }, more: more.filter(m => m.input.checked).map(m => ({ src: m.g.src, snapshot: m.g.snapshots[0].id })) });
+        follow().catch(e => say(e.message));
+      }, "primary")));
+  }
+  if (!ready) { fill(para("This machine runs from the rescue stick. First connect it to your backups:"), el("ol", {}, el("li", { textContent: "From a backup server: on the server's page, choose Replace this machine beside the lost one. Paste the code below, with its recovery key." }), el("li", { textContent: "From cloud storage: open Settings, then Cloud storage, and use Open the backups of a machine that was lost." }))); return box; }
+  if ((await api("GET", "/rescue")).state.status === "idle") choose().catch(e => fill(el("div", { className: "failed", textContent: e.message }), button("Try again", choose))); else follow().catch(e => say(e.message));
+  return box;
+}
+
 const POLICY = `"tagOwners": {
   "tag:backuphub-server": ["autogroup:admin"],
   "tag:backuphub-client": ["autogroup:admin"]
@@ -688,6 +726,7 @@ function hostPicker(chosen) {
     actions: n => n.path === "/" ? [] : [button(n.dir ? "Add this folder" : "Add this file", () => { chosen.add(n.path); showPicked(); }, "primary")] }]);
   showPicked();
   files.open().catch(e => say(e.message));
+  files.node.choose = paths => { chosen.clear(); paths.forEach(p => chosen.add(p)); showPicked(); };
   return [files.node, el("h3", { textContent: "To back up" }), picked];
 }
 
@@ -1182,8 +1221,15 @@ function jobForm(j, clock, encryptedOnly, canCompact, place = { server: true }) 
       el("div", { className: "row" }, button("Leave these out", () => { ex.input.value = [...ex.input.value.split("\n").filter(x => x.trim()), ...picks.filter(f => f.input.checked).map(f => f.pattern)].join("\n"); ideas.replaceChildren(soft("Added. Save the job to use them.")); }))] : [soft("Nothing big was found that is not worth backing up.")]),
       d.whole ? "" : soft("There was no time to look at everything."));
   });
+  // Everything that a rescue stick needs to bring this machine back.
+  const whole = !place.native && button("Whole machine", async () => {
+    const m = await api("GET", "/client/machine"), old = ex.input.value.split("\n").filter(x => x.trim());
+    ex.input.value = [...new Set([...old, ...m.excludes])].join("\n"); picker[0].choose(m.paths);
+    ideas.replaceChildren(soft("This takes the system and its programs, so that a rescue stick can put the whole machine on a new disk. " + (m.disks.length ? "These other disks are left out. Use a job of their own for them: " + m.disks.join(", ") + "." : "")));
+  });
+  const picker = hostPicker(chosen);
   const safe = el("input", { type: "checkbox", checked: j.id ? !!j.databases : true });
-  return { node: [...name.node, ...kind.node, about, convert, el("label", { textContent: "Files and folders" }), ...hostPicker(chosen), ...ex.node, el("div", { className: "row" }, suggest), ideas,
+  return { node: [...name.node, ...kind.node, about, convert, el("label", { textContent: "Files and folders" }), ...picker, ...ex.node, el("div", { className: "row" }, suggest, whole), ideas,
     el("label", { className: "check" }, safe, "Make safe copies of databases first"), soft("Copying a database while a program uses it can give a copy that does not open. This makes a proper copy of each SQLite database in these folders, and of databases in Docker if you allow that under Settings. The copies need room on this machine."), ...sched.node, soft("If this machine is off at the set time, the backup starts when it is back on.")],
     value() {
       if (!chosen.size) throw new Error("Add at least one file or folder");
@@ -1318,7 +1364,7 @@ async function clientPage() {
     ["jobs", "Jobs", card("Backup jobs", el("div", { className: "row top" }, button("Add a job", addPage, "primary"), s.server && button("Browse all backups", allBackups)), jobs), spread(s.server && s.jobs.some(j => j.kind === "encrypted") && oldCard(s), copyCard)],
     ["history", "History", card("History", el("div", { className: "wide" }, runs))],
     ["settings", "Settings", spread(s.server && pairing, await cloudCard(), await databaseCard(), await speedCard(), await tailnetCard("client", clientPage), await monitorCard(), await alertsCard(), await twoStepCard(), roleCard(state))]], id => { if (disk) { disk.shown(id === "explorer"); album.shown(id === "photos"); } });
-  main.replaceChildren(tabs.bar, trouble, live.node, s.server ? "" : pairing, ...tabs.panels);
+  main.replaceChildren(tabs.bar, trouble, s.rescue ? await rescueCard(s.server || s.cloud) : "", live.node, s.server ? "" : pairing, ...tabs.panels);
   tabs.start();
   if (s.server) measure().catch(() => {});
   let tick = 0, waiting = false;
