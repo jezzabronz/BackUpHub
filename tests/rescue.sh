@@ -2,7 +2,7 @@
 # Backs up a whole machine, loses it, and brings it back on an empty disk with the real rescue stick, in virtual machines.
 # Then starts it with old and with new firmware. Needs QEMU, KVM, OVMF and sudo, so it runs on GitHub. Usage: tests/rescue.sh [IMAGE]
 set -e; cd "$(dirname "$0")/.."; app=${1:-backuphub:dev}; w=$(mktemp -d -p "${RUNNER_TEMP:-/tmp}")
-trap 'for f in "$w"/*.log; do echo "--- $f"; tail -c 2500 "$f" | tr -cd "\11\12\40-\176"; done; docker logs --tail 30 rescue-server; docker rm -f rescue-server rescue-client >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null' ERR
+trap 'for f in "$w"/*.log; do echo "--- $f"; tail -c 7000 "$f" | tr -cd "\11\12\40-\176"; done; docker logs --tail 30 rescue-server; docker rm -f rescue-server rescue-client >/dev/null 2>&1; kill $(jobs -p) 2>/dev/null' ERR
 bash rescue/build.sh "$app" & docker build -q -t backuphub:machine -f tests/Dockerfile.machine tests >/dev/null & wait %1 && wait %2
 sudo mkdir -p "$w/machine"; id=$(docker create backuphub:machine true); docker export "$id" | sudo tar -x -C "$w/machine"; docker rm "$id" >/dev/null
 echo kakapo | sudo tee "$w/machine/etc/marker" >/dev/null; echo machine | sudo tee "$w/machine/etc/hostname" >/dev/null
