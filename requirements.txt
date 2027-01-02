@@ -6,3 +6,5 @@ python-multipart
 argon2-cffi
 cryptography
 segno
+pillow
+pillow-heif

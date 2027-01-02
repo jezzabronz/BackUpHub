@@ -1,4 +1,5 @@
 """Browse, download and restore. Used by both roles, over either kind of storage."""
+import collections
 import itertools
 import os
 import secrets
@@ -8,10 +9,10 @@ import time
 from urllib.parse import quote
 
 from fastapi import HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import history, view
+from . import history, photos, view
 from .compact import merge_trash
 from .encrypted import ResticError
 from .readable import ReadableError
@@ -56,6 +57,7 @@ class Browser:
         self.targets_root = os.environ.get("HUB_TARGETS", "/targets")
         self.restores, self.lock = [], threading.Lock()
         self.differ, self.names, self.binned = history.Differ(), history.Names(), {}
+        self.thumbs = photos.Thumbs()
 
     def inside(self, path):
         """Turn a path as seen on the backed-up machine into the stored path."""
@@ -103,20 +105,42 @@ class Browser:
             raise HTTPException(422, "Type a part of the name")
         if hasattr(e, "search"):
             return guarded(e.search, words)
+        names, gone = self.ever(e, src, snapshots)
+        found = history.found({p: s for p, (s, _) in names.items()}, gone, words)
+        for f in found["files"]:
+            f["view"] = view.kind(f["name"])
+        return found
+
+    def ever(self, e, src, snapshots):
+        """({path: (newest backup with it, when it was changed)}, {path: (when it was deleted, last backup with it)})"""
         show, newest, names = self.outside if e.prefixed else str, {}, {}
         for s in sorted(snapshots, key=lambda s: s["time"]):
             newest[s["name"], tuple(s["paths"])] = s["id"]
         for i in newest.values():
-            names.update((show(p), i) for p in guarded(self.names.of, e, src, i))
+            names.update((show(p), (i, at)) for p, at in guarded(self.names.of, e, src, i))
         gone = guarded(self.differ.deleted, e, src, snapshots, show)
         if hasattr(e, "binned"):
             gone = guarded(merge_trash, gone, e, self.binned)
         if hasattr(e, "binned_names"):
             gone = {**e.binned_names(), **gone}
-        found = history.found(names, gone, words)
-        for f in found["files"]:
-            f["view"] = view.kind(f["name"])
-        return found
+        return names, gone
+
+    def album(self, e, src, snapshots, month):
+        """The months that have photos, or the photos of one month"""
+        if hasattr(e, "album"):
+            return guarded(e.album, month)
+        names, gone = self.ever(e, src, snapshots)
+        show, times = self.outside if e.prefixed else str, {}
+        gone = {p: x for p, x in gone.items() if p not in names and photos.wanted(p)}
+        # The dates of deleted ones are in the last backup that has them. Reading many lists would take too long.
+        many = collections.Counter(s for _, s in gone.values())
+        for s, _ in many.most_common(4):
+            times.update(((s, show(p)), at) for p, at in guarded(self.names.of, e, src, s) if at)
+        every = photos.merge(names, {p: (s, times.get((s, p), 0)) for p, (_, s) in gone.items()}, {p: when for p, (when, _) in gone.items()})
+        if not month:
+            return {"months": photos.months(every)}
+        found = [p for p in every if photos.month(p["taken"]) == month]
+        return {"photos": [{**p, "view": view.kind(p["name"]), "movie": photos.ending(p["name"]) in photos.MOVIES} for p in found[:photos.SHOWN]], "more": max(0, len(found) - photos.SHOWN)}
 
     def attach(self, r, prefix, engine_for, snapshots_for):
         """prefix must contain {src}, which engine_for turns into a storage engine."""
@@ -144,6 +168,22 @@ class Browser:
         @r.get(prefix + "/search")
         def search(src: str, q: str = Query(max_length=200)):
             return self.find(engine_for(src), src, guarded(snapshots_for, src), q)
+
+        @r.get(prefix + "/photos")
+        def album(src: str, month: str = Query("", pattern=r"^(\d{4}-\d\d|unknown)?$")):
+            return self.album(engine_for(src), src, guarded(snapshots_for, src), month)
+
+        @r.get(prefix + "/{snap}/thumb")
+        def thumb(src: str, snap: str, path: str, side: int = Query(320, ge=64, le=2048)):
+            """A small picture of a photo. There is none of films."""
+            e = engine_for(src)
+            if photos.ending(path) not in photos.ALL - photos.MOVIES:
+                raise HTTPException(415, "This is not a photo")
+            full = self.stored(e, path)
+            picture = self.thumbs.get((src, snap, path, side), path, side, lambda: chunks(guarded(e.open_file, snap, full)))
+            if not picture:
+                raise HTTPException(415, "This photo cannot be shown here. Download it instead")
+            return Response(picture, media_type="image/jpeg")
 
         @r.get(prefix + "/trash")
         def trash(src: str, path: str = "/"):

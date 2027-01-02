@@ -800,6 +800,12 @@ def build(data, require, port, web_cert):
         e = readable(cid, uid)
         return browser.find(e, f"{cid}.{uid}", e.listing(), q[:200])
 
+    @public.get("/readable/{uid}/photos")
+    def readable_photos(uid: str, request: Request, month: str = ""):
+        cid = agent(request)["id"]
+        e = readable(cid, uid)
+        return browser.album(e, f"{cid}.{uid}", e.listing(), month[:10])
+
     @public.get("/readable/{uid}/trash")
     def readable_trash(uid: str, path: str, request: Request):
         return guarded(readable(agent(request)["id"], uid).trash, path)

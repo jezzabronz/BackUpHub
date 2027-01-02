@@ -25,6 +25,7 @@ Incremental backups between Linux machines, set up entirely from a web page on e
 - **Phone alerts** for failed or overdue backups, lost connections and low storage, through Home Assistant, ntfy or email, and a summary every week if you like.
 - **Search every backup by name**, including files that were deleted long ago.
 - **Speed limits** by time of day, and **two-step sign-in** with an authenticator app.
+- **A photo timeline** of every photo in the backups by month, including deleted ones.
 - **Suggestions for what to leave out**: caches and other things that programs make again by themselves.
 - **A forecast** of when the backup disk will be full.
 
@@ -105,6 +106,15 @@ You get one version per backup, so a file saved twice between two backups keeps 
 Open the **Explorer** tab, type parts of the name or folder under **Find a file in every backup**, and choose **Search**. It looks in the newest backup of each job, and in everything that was deleted since the oldest one. Click a file to see its versions. The first search reads the lists of all files, which can take a few minutes with many of them.
 
 The server cannot search encrypted backups. Search on the client's page for those, or unlock them on the server and use **Browse**.
+
+### Look through your photos
+
+Open the **Photos** tab. It shows every photo and film in the backups, month by month, whichever job or backup they are in. Deleted ones are marked, and **Restore** gets them back.
+
+- The date comes from the name if there is one in it, as phones do, and otherwise from the file.
+- iPhone photos (HEIC) and most raw camera files are shown too. Films have no small picture.
+- Small pictures are only kept in memory, so the first look at a month can be slow with compact and encrypted backups.
+- The server cannot show photos in encrypted backups. Look on the client's page for those.
 
 ### Old backups
 
