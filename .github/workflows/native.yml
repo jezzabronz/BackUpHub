@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install -q -r requirements.txt pyinstaller && python native/build.py
+      - run: pip install -q --only-binary :all: -r requirements.txt pyinstaller && python native/build.py  # anything compiled here would need libraries that other computers lack
       - name: Test the packed program
         run: |
           curl -fsSL -o server.pack https://github.com/restic/rest-server/releases/download/v0.14.0/rest-server_0.14.0_${{ matrix.server }}
